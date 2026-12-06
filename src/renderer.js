@@ -62,10 +62,14 @@ function updateStatus() {
 }
 
 function setActivePane(tab, pane) {
+  if (tab.activePane === pane) return;
   tab.activePane?.element.classList.remove('is-active');
   tab.activePane = pane;
   pane?.element.classList.add('is-active');
-  if (current?.activeTab === tab) updateStatus();
+  if (current?.activeTab === tab) {
+    updateStatus();
+    saveWorkspaceLayout();
+  }
 }
 
 function renderTabs(workspace) {
@@ -98,8 +102,13 @@ function activateTab(tab, focus = true) {
   workspace.activeTab = tab;
   tab.layoutElement.hidden = false;
   renderTabs(workspace);
+  if (!tab.mounted) {
+    tab.mounted = true;
+    for (const pane of tab.panes) pane.mount();
+  }
   if (focus) tab.activePane?.focus();
   updateStatus();
+  saveWorkspaceLayout();
 }
 
 function mountWorkspaceRow(workspace) {
@@ -200,12 +209,31 @@ function moveWorkspaceBefore(workspace, before) {
   workspaces.clear();
   for (const item of ordered) workspaces.set(item.key, item);
   workspaceList.insertBefore(workspace.row, nextRow);
-  saveOpenFolders();
+  saveWorkspaceLayout();
 }
 
-function saveOpenFolders() {
+function serializeLayout(node) {
+  if (node instanceof TerminalPane) return node.number;
+  return {
+    direction: node.direction,
+    ratio: node.ratio,
+    first: serializeLayout(node.first),
+    second: serializeLayout(node.second),
+  };
+}
+
+function saveWorkspaceLayout() {
   if (restoring) return;
-  api.saveWorkspaces({ folders: [...workspaces.values()].map(workspace => workspace.path), active: current?.path });
+  const folders = [...workspaces.values()].map(workspace => ({
+    path: workspace.path,
+    activeTab: workspace.activeTab?.number,
+    tabs: workspace.tabs.map(tab => ({
+      number: tab.number,
+      activePane: tab.activePane?.number,
+      layout: serializeLayout(tab.root),
+    })),
+  }));
+  api.saveWorkspaces({ folders, active: current?.path });
 }
 
 function activate(workspace, focus = true, reveal = true) {
@@ -232,8 +260,8 @@ function activate(workspace, focus = true, reveal = true) {
   } else {
     renderTabs(workspace);
     updateStatus();
+    if (!workspace) saveWorkspaceLayout();
   }
-  saveOpenFolders();
 }
 
 function enqueueFolder(directory, options = {}) {
@@ -264,8 +292,9 @@ function enqueueFolder(directory, options = {}) {
     const workspace = { key, path: resolved, name: folderName(resolved), tabs: [], nextTab: 1 };
     workspaces.set(key, workspace);
     mountWorkspaceRow(workspace);
+    if (options.saved?.tabs.length) restoreTabs(workspace, options.saved);
     activate(workspace, false, !options.bulk);
-    openTab(workspace, options.preset || 'single');
+    if (!workspace.activeTab) openTab(workspace, options.preset || 'single');
     return true;
   }).catch(error => {
     console.error(error);
@@ -350,12 +379,14 @@ function layout(node) {
     const offset = across ? event.clientX - bounds.left : event.clientY - bounds.top;
     resize(offset / dimension, dimension);
   });
+  divider.addEventListener('lostpointercapture', saveWorkspaceLayout);
   divider.addEventListener('keydown', event => {
     const negative = across ? 'ArrowLeft' : 'ArrowUp';
     const positive = across ? 'ArrowRight' : 'ArrowDown';
     if (event.key !== negative && event.key !== positive) return;
     event.preventDefault();
     resize(node.ratio + (event.key === negative ? -0.04 : 0.04), across ? split.clientWidth : split.clientHeight);
+    saveWorkspaceLayout();
   });
 
   setRatio(node.ratio);
@@ -368,8 +399,9 @@ function redrawLayout(tab) {
   updateStatus();
 }
 
-function createPane(tab) {
-  const pane = new TerminalPane(tab.workspace, tab.nextPane++,
+function createPane(tab, number = tab.nextPane) {
+  tab.nextPane = Math.max(tab.nextPane, number + 1);
+  const pane = new TerminalPane(tab.workspace, number,
     () => setActivePane(tab, pane),
     () => closePane(tab, pane),
     updateStatus, appearance);
@@ -378,22 +410,42 @@ function createPane(tab) {
   return pane;
 }
 
-function splitLayout(direction, first, second) {
-  return { direction, ratio: 0.5, first, second };
+function splitLayout(direction, first, second, ratio = 0.5) {
+  return { direction, ratio, first, second };
 }
 
-function openTab(workspace, preset) {
+function createTab(workspace, number = workspace.nextTab) {
   const layoutElement = document.createElement('div');
   layoutElement.className = 'workspace-layout';
   layoutElement.id = `tab-panel-${crypto.randomUUID()}`;
+  layoutElement.hidden = true;
   layoutElement.setAttribute('role', 'tabpanel');
   layoutElement.setAttribute('aria-labelledby', `${layoutElement.id}-tab`);
   terminalArea.append(layoutElement);
-  const tab = { workspace, layoutElement, number: workspace.nextTab++, nextPane: 1, panes: new Set() };
+  workspace.nextTab = Math.max(workspace.nextTab, number + 1);
+  const tab = { workspace, layoutElement, number, nextPane: 1, panes: new Set(), mounted: false };
   workspace.tabs.push(tab);
-  setTabCount(workspace);
-  activateTab(tab, false);
+  return tab;
+}
 
+function restoreLayout(tab, node) {
+  if (typeof node === 'number') return createPane(tab, node);
+  return splitLayout(node.direction, restoreLayout(tab, node.first), restoreLayout(tab, node.second), node.ratio);
+}
+
+function restoreTabs(workspace, saved) {
+  for (const entry of saved.tabs) {
+    const tab = createTab(workspace, entry.number);
+    tab.root = restoreLayout(tab, entry.layout);
+    redrawLayout(tab);
+    setActivePane(tab, [...tab.panes].find(pane => pane.number === entry.activePane) || tab.panes.values().next().value);
+  }
+  workspace.activeTab = workspace.tabs.find(tab => tab.number === saved.activeTab) || workspace.tabs[0];
+  setTabCount(workspace);
+}
+
+function openTab(workspace, preset) {
+  const tab = createTab(workspace);
   const count = { single: 1, right: 2, bottom: 2, grid: 4 }[preset];
   const [first, second, third, fourth] = Array.from({ length: count }, () => createPane(tab));
   switch (preset) {
@@ -409,9 +461,9 @@ function openTab(workspace, preset) {
       tab.root = splitLayout(preset, first, second);
   }
   redrawLayout(tab);
-  for (const pane of tab.panes) pane.mount();
   setActivePane(tab, first);
-  first.focus();
+  setTabCount(workspace);
+  activateTab(tab);
 }
 
 function addPane(tab, direction) {
@@ -438,6 +490,7 @@ function closePane(tab, pane) {
   disposePane(tab, pane);
   tab.root = updateLayout(tab.root, pane, null);
   if (tab.activePane === pane) setActivePane(tab, [...tab.panes].at(-1));
+  else saveWorkspaceLayout();
   redrawLayout(tab);
   tab.activePane.focus();
 }
@@ -476,7 +529,7 @@ function closeWorkspace(workspace) {
   for (const tab of workspace.tabs) disposeTab(tab);
   workspace.row.remove();
   if (current === workspace) activate(order[index + 1] || order[index - 1]);
-  else saveOpenFolders();
+  else saveWorkspaceLayout();
 }
 
 async function refreshTree() {
@@ -557,12 +610,12 @@ activate(undefined);
 void refreshTree();
 const initialized = api.initialize().then(async ({ folders, home, importFolders, saved, terminalAppearance }) => {
   appearance = terminalAppearance;
-  for (const directory of saved.folders) await enqueueFolder(directory, { silent: true, bulk: true });
+  for (const folder of saved.folders) await enqueueFolder(folder.path, { silent: true, bulk: true, saved: folder });
   if (current) activate(workspaces.get(folderKey(saved.active || '')) || current);
   for (const directory of folders) await enqueueFolder(directory, { silent: true });
   if (importFolders) await importCmdFolders();
   else if (!current) await enqueueFolder(home);
 }).finally(() => {
   restoring = false;
-  saveOpenFolders();
+  saveWorkspaceLayout();
 });

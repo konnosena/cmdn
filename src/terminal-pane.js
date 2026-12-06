@@ -135,8 +135,8 @@ export class TerminalPane {
   dispose() {
     this.disposed = true;
     this.running = false;
-    this.observer.disconnect();
+    this.observer?.disconnect();
     this.terminal.dispose();
-    window.cmdn.closeTerminal(this.id);
+    if (this.observer) window.cmdn.closeTerminal(this.id);
   }
 }

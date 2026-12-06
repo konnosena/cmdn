@@ -75,11 +75,44 @@ function workspaceStatePath() {
   return path.join(app.getPath('userData'), 'open-folders.json');
 }
 
+function savedLayout(value, panes) {
+  if (Number.isSafeInteger(value) && value > 0 && !panes.has(value)) {
+    panes.add(value);
+    return value;
+  }
+  if (value?.direction !== 'right' && value?.direction !== 'bottom') return null;
+
+  const first = savedLayout(value.first, panes);
+  const second = savedLayout(value.second, panes);
+  if (!first || !second) return first || second;
+  const ratio = Number.isFinite(value.ratio) && value.ratio > 0 && value.ratio < 1 ? value.ratio : 0.5;
+  return { direction: value.direction, ratio, first, second };
+}
+
+function savedTabs(value) {
+  const tabs = [];
+  const numbers = new Set();
+  for (const tab of Array.isArray(value) ? value : []) {
+    if (!Number.isSafeInteger(tab?.number) || tab.number < 1 || numbers.has(tab.number)) continue;
+    const panes = new Set();
+    const layout = savedLayout(tab.layout, panes);
+    if (!layout) continue;
+    numbers.add(tab.number);
+    tabs.push({ number: tab.number, layout, activePane: panes.has(tab.activePane) ? tab.activePane : null });
+  }
+  return tabs;
+}
+
 function workspaceState(value) {
-  const folders = Array.isArray(value?.folders)
-    ? value.folders.filter(directory => typeof directory === 'string' && path.isAbsolute(directory))
-    : [];
-  return { folders, active: folders.includes(value?.active) ? value.active : null };
+  const folders = [];
+  for (const entry of Array.isArray(value?.folders) ? value.folders : []) {
+    const directory = typeof entry === 'string' ? entry : entry?.path;
+    if (typeof directory !== 'string' || !path.isAbsolute(directory)) continue;
+    const tabs = savedTabs(entry.tabs);
+    const activeTab = tabs.some(tab => tab.number === entry.activeTab) ? entry.activeTab : null;
+    folders.push({ path: directory, tabs, activeTab });
+  }
+  return { folders, active: folders.some(folder => folder.path === value.active) ? value.active : null };
 }
 
 function readWorkspaceState() {
