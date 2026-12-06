@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'">
+  <title>cmdn</title>
+  <link rel="stylesheet" href="renderer.css">
+</head>
+<body>
+  <header class="app-bar">
+    <div class="brand"><span id="brand-icon"></span><span>cmdn</span></div>
+    <button id="app-menu" class="app-menu-button" type="button" aria-haspopup="menu">メニュー</button>
+    <form id="address-form" class="address">
+      <span id="address-icon"></span>
+      <input id="address" aria-label="フォルダーのパス" placeholder="フォルダーのパス" autocomplete="off" spellcheck="false">
+      <button id="address-go" class="icon-button" type="submit" aria-label="パスを開く" title="パスを開く"></button>
+    </form>
+  </header>
+  <main class="app-columns">
+    <aside class="sidebar explorer" aria-label="エクスプローラー">
+      <div id="folder-tree" class="sidebar-content"></div>
+    </aside>
+    <aside class="sidebar workspaces" aria-label="開いているフォルダー">
+      <div id="workspace-list" class="sidebar-content"></div>
+    </aside>
+    <section class="terminal-section" aria-label="コマンド プロンプト">
+      <div id="cmd-tab-bar" class="cmd-tab-bar" hidden>
+        <div id="cmd-tabs" class="cmd-tabs" role="tablist" aria-label="cmdタブ"></div>
+        <button id="add-cmd-tab" class="icon-button" type="button" title="cmdタブを追加" aria-label="cmdタブを追加"></button>
+        <div class="terminal-actions">
+          <button id="split-right" class="icon-button" type="button" title="左右に分割" aria-label="左右に分割"></button>
+          <button id="split-bottom" class="icon-button" type="button" title="上下に分割" aria-label="上下に分割"></button>
+        </div>
+      </div>
+      <div id="terminal-area" class="terminal-area">
+        <div id="empty-state" class="empty-state">
+          <span id="empty-icon" class="empty-icon"></span>
+          <button id="choose-folder" class="toolbar-button" type="button">フォルダーを開く</button>
+        </div>
+      </div>
+    </section>
+  </main>
+  <footer class="status-bar">
+    <div id="notice" class="notice" role="status"></div>
+    <div id="terminal-status" class="terminal-status"></div>
+  </footer>
+  <script defer src="renderer.js"></script>
+</body>
+</html>

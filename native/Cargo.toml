@@ -1,0 +1,8 @@
+[package]
+name = "cmdn-folders"
+version = "1.0.0"
+edition = "2024"
+
+[dependencies]
+serde_json = "1.0"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }

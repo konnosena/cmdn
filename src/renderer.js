@@ -1,0 +1,566 @@
+import '@xterm/xterm/css/xterm.css';
+import './style.css';
+import { FolderTree, folderKey, folderName } from './folder-tree.js';
+import { icon, iconButton } from './icons.js';
+import { TerminalPane } from './terminal-pane.js';
+
+const api = window.cmdn;
+const get = id => document.getElementById(id);
+const address = get('address');
+const notice = get('notice');
+const terminalArea = get('terminal-area');
+const tabList = get('cmd-tabs');
+const workspaceList = get('workspace-list');
+const workspaces = new Map();
+const terminals = new Map();
+let current;
+let openQueue = Promise.resolve();
+let workspaceDrag;
+let dragScrollFrame;
+let dropGuide;
+let restoring = true;
+let importing = false;
+let refreshing = false;
+
+const tree = new FolderTree(get('folder-tree'), showError);
+
+for (const [id, glyph] of Object.entries({
+  'brand-icon': 'terminal', 'address-icon': 'folder', 'address-go': 'arrow',
+  'app-menu': 'menu', 'empty-icon': 'terminal',
+  'split-right': 'right', 'split-bottom': 'bottom', 'add-cmd-tab': 'plus',
+})) {
+  get(id).prepend(icon(glyph));
+}
+
+function setNotice(message, kind = '') {
+  notice.textContent = message;
+  notice.title = message;
+  notice.dataset.kind = kind;
+}
+
+function showError(message, path) {
+  setNotice(path ? `${message} ${path}` : message, 'error');
+}
+
+function clearError() {
+  setNotice('');
+  address.removeAttribute('aria-invalid');
+}
+
+function focusAddress() {
+  address.focus();
+  address.select();
+}
+
+function updateStatus() {
+  const tab = current?.activeTab;
+  const pane = tab?.activePane;
+  const size = pane?.terminal;
+  const amount = tab?.panes.size;
+  get('terminal-status').textContent = size ? `${amount} 個の cmd　·　${size.cols} × ${size.rows}` : '';
+}
+
+function setActivePane(tab, pane) {
+  tab.activePane?.element.classList.remove('is-active');
+  tab.activePane = pane;
+  pane?.element.classList.add('is-active');
+  if (current?.activeTab === tab) updateStatus();
+}
+
+function renderTabs(workspace) {
+  tabList.replaceChildren();
+  for (const tab of workspace?.tabs || []) {
+    const active = workspace.activeTab === tab;
+    const item = document.createElement('div');
+    item.className = active ? 'cmd-tab is-current' : 'cmd-tab';
+    const select = document.createElement('button');
+    select.className = 'cmd-tab-select';
+    select.id = `${tab.layoutElement.id}-tab`;
+    select.type = 'button';
+    select.tabIndex = active ? 0 : -1;
+    select.setAttribute('role', 'tab');
+    select.setAttribute('aria-selected', String(active));
+    select.setAttribute('aria-controls', tab.layoutElement.id);
+    select.textContent = `タブ ${tab.number}`;
+    select.addEventListener('click', () => activateTab(tab));
+    const close = iconButton('close', `タブ ${tab.number}を閉じる`);
+    close.addEventListener('click', () => closeTab(tab));
+    item.append(select, close);
+    tabList.append(item);
+  }
+  tabList.querySelector('[aria-selected=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+
+function activateTab(tab, focus = true) {
+  const workspace = tab.workspace;
+  if (workspace.activeTab) workspace.activeTab.layoutElement.hidden = true;
+  workspace.activeTab = tab;
+  tab.layoutElement.hidden = false;
+  renderTabs(workspace);
+  if (focus) tab.activePane?.focus();
+  updateStatus();
+}
+
+function mountWorkspaceRow(workspace) {
+  const row = document.createElement('div');
+  row.className = 'workspace-row';
+  const button = document.createElement('button');
+  button.className = 'workspace-select';
+  button.type = 'button';
+  button.title = workspace.path;
+  button.setAttribute('aria-haspopup', 'menu');
+  const details = document.createElement('span');
+  details.className = 'workspace-details';
+  const name = document.createElement('span');
+  const directory = document.createElement('span');
+  name.className = 'workspace-name truncate';
+  name.textContent = workspace.name;
+  directory.className = 'workspace-path truncate';
+  directory.textContent = workspace.path;
+  details.append(name, directory);
+  const count = document.createElement('span');
+  count.className = 'tab-count';
+  button.append(icon('folder'), details, count);
+  button.addEventListener('click', () => activate(workspace));
+  button.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || !event.isPrimary) return;
+    workspaceDrag = { workspace, pointerId: event.pointerId, x: event.clientX, y: event.clientY, active: false };
+  });
+  row.addEventListener('contextmenu', event => {
+    event.preventDefault();
+    api.showWorkspaceMenu(workspace.key);
+  });
+  row.append(button);
+  workspaceList.append(row);
+  Object.assign(workspace, { row, button, count });
+}
+
+function workspaceAtDrop(y) {
+  for (const workspace of workspaces.values()) {
+    if (workspace === workspaceDrag.workspace) continue;
+    const bounds = workspace.row.getBoundingClientRect();
+    if (y < bounds.top + bounds.height / 2) return workspace;
+  }
+  return undefined;
+}
+
+function clearDropGuide() {
+  dropGuide?.removeAttribute('data-drop-position');
+  dropGuide = undefined;
+}
+
+function endWorkspaceDrag() {
+  cancelAnimationFrame(dragScrollFrame);
+  dragScrollFrame = undefined;
+  clearDropGuide();
+  workspaceDrag?.workspace.row.classList.remove('is-dragging');
+  workspaceDrag = undefined;
+}
+
+function insideWorkspaceList(x, y, bounds) {
+  return x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom;
+}
+
+function updateWorkspaceDrag() {
+  const { workspace, x, y } = workspaceDrag;
+  const bounds = workspaceList.getBoundingClientRect();
+  if (!insideWorkspaceList(x, y, bounds)) {
+    clearDropGuide();
+    return;
+  }
+
+  const before = workspaceAtDrop(y);
+  const row = before?.row || [...workspaces.values()].findLast(item => item !== workspace)?.row;
+  const position = before ? 'before' : 'after';
+  if (row !== dropGuide || row?.dataset.dropPosition !== position) {
+    clearDropGuide();
+    if (row) {
+      row.dataset.dropPosition = position;
+      dropGuide = row;
+    }
+  }
+
+  const step = y < bounds.top + 24 ? -8 : y > bounds.bottom - 24 ? 8 : 0;
+  if (!step) return;
+  dragScrollFrame = requestAnimationFrame(() => {
+    const previous = workspaceList.scrollTop;
+    workspaceList.scrollTop += step;
+    if (workspaceList.scrollTop !== previous) updateWorkspaceDrag();
+  });
+}
+
+function moveWorkspaceBefore(workspace, before) {
+  const nextRow = before?.row || null;
+  if (workspace.row.nextElementSibling === nextRow) return;
+
+  const ordered = [...workspaces.values()].filter(item => item !== workspace);
+  const index = before ? ordered.indexOf(before) : ordered.length;
+  ordered.splice(index, 0, workspace);
+  workspaces.clear();
+  for (const item of ordered) workspaces.set(item.key, item);
+  workspaceList.insertBefore(workspace.row, nextRow);
+  saveOpenFolders();
+}
+
+function saveOpenFolders() {
+  if (restoring) return;
+  api.saveWorkspaces({ folders: [...workspaces.values()].map(workspace => workspace.path), active: current?.path });
+}
+
+function activate(workspace, focus = true, reveal = true) {
+  if (current && current !== workspace) {
+    if (current.activeTab) current.activeTab.layoutElement.hidden = true;
+    current.row.classList.remove('is-current');
+    current.button.removeAttribute('aria-current');
+  }
+  current = workspace;
+  clearError();
+  address.value = workspace?.path || '';
+  get('empty-state').hidden = Boolean(workspace);
+  get('cmd-tab-bar').hidden = !workspace;
+  get('split-right').disabled = !workspace;
+  get('split-bottom').disabled = !workspace;
+  if (reveal) void tree.select(workspace?.path || '');
+
+  if (workspace) {
+    workspace.row.classList.add('is-current');
+    workspace.button.setAttribute('aria-current', 'true');
+  }
+  if (workspace?.activeTab) {
+    activateTab(workspace.activeTab, focus);
+  } else {
+    renderTabs(workspace);
+    updateStatus();
+  }
+  saveOpenFolders();
+}
+
+function enqueueFolder(directory, options = {}) {
+  openQueue = openQueue.then(async () => {
+    let resolved;
+    try {
+      resolved = await api.resolve(directory, options.relative ? current?.path : undefined);
+    } catch {
+      if (options.silent) return;
+      showError('フォルダーを開けませんでした。', directory);
+      if (options.relative) {
+        address.setAttribute('aria-invalid', 'true');
+        focusAddress();
+      }
+      return;
+    }
+
+    const key = folderKey(resolved);
+    const existing = workspaces.get(key);
+    if (existing) {
+      if (!options.bulk) {
+        activate(existing);
+        if (options.preset) openTab(existing, options.preset);
+      }
+      return;
+    }
+
+    const workspace = { key, path: resolved, name: folderName(resolved), tabs: [], nextTab: 1 };
+    workspaces.set(key, workspace);
+    mountWorkspaceRow(workspace);
+    activate(workspace, false, !options.bulk);
+    openTab(workspace, options.preset || 'single');
+    return true;
+  }).catch(error => {
+    console.error(error);
+    showError('フォルダーを開けませんでした。', directory);
+  });
+  return openQueue;
+}
+
+async function importCmdFolders() {
+  if (importing) return;
+  importing = true;
+  setNotice('外部cmdのフォルダーを検出中…');
+  try {
+    const folders = await api.externalFolders();
+    const previous = current;
+    let opened = 0;
+    for (const directory of folders) {
+      if (await enqueueFolder(directory, { silent: true, bulk: true })) opened++;
+    }
+    if (opened) {
+      activate(workspaces.get(previous?.key) || current);
+      setNotice(`${opened} 件の作業フォルダーを追加しました。`);
+    } else if (folders.length && folders.every(directory => workspaces.has(folderKey(directory)))) {
+      setNotice('検出した作業フォルダーはすでに開いています。');
+    } else {
+      setNotice('追加できる作業フォルダーが見つかりませんでした。');
+    }
+  } catch (error) {
+    console.error(error);
+    showError('外部cmdの作業フォルダーを読み込めませんでした。');
+  } finally {
+    importing = false;
+  }
+}
+
+function updateLayout(node, pane, replacement) {
+  if (node === pane) return replacement;
+  if (node instanceof TerminalPane) return node;
+  node.first = updateLayout(node.first, pane, replacement);
+  node.second = updateLayout(node.second, pane, replacement);
+  return node.first && node.second ? node : node.first || node.second;
+}
+
+function layout(node) {
+  if (node instanceof TerminalPane) return node.element;
+
+  const split = document.createElement('div');
+  split.className = `split split-${node.direction}`;
+  const first = layout(node.first);
+  const second = layout(node.second);
+  const divider = document.createElement('div');
+  const across = node.direction === 'right';
+  divider.className = 'divider';
+  divider.setAttribute('role', 'separator');
+  divider.setAttribute('aria-label', across ? '左右のペイン幅' : '上下のペイン高さ');
+  divider.setAttribute('aria-orientation', across ? 'vertical' : 'horizontal');
+  divider.setAttribute('aria-valuemin', '0');
+  divider.setAttribute('aria-valuemax', '100');
+  divider.tabIndex = 0;
+
+  function setRatio(ratio) {
+    node.ratio = ratio;
+    first.style.flexGrow = ratio;
+    second.style.flexGrow = 1 - ratio;
+    divider.setAttribute('aria-valuenow', String(Math.round(ratio * 100)));
+  }
+
+  function resize(ratio, dimension) {
+    const limit = Math.min(0.45, (across ? 140 : 82) / dimension);
+    setRatio(Math.min(1 - limit, Math.max(limit, ratio)));
+  }
+
+  divider.addEventListener('pointerdown', event => {
+    if (event.button !== 0) return;
+    divider.setPointerCapture(event.pointerId);
+    event.preventDefault();
+  });
+  divider.addEventListener('pointermove', event => {
+    if (!divider.hasPointerCapture(event.pointerId)) return;
+    const bounds = split.getBoundingClientRect();
+    const dimension = across ? bounds.width : bounds.height;
+    const offset = across ? event.clientX - bounds.left : event.clientY - bounds.top;
+    resize(offset / dimension, dimension);
+  });
+  divider.addEventListener('keydown', event => {
+    const negative = across ? 'ArrowLeft' : 'ArrowUp';
+    const positive = across ? 'ArrowRight' : 'ArrowDown';
+    if (event.key !== negative && event.key !== positive) return;
+    event.preventDefault();
+    resize(node.ratio + (event.key === negative ? -0.04 : 0.04), across ? split.clientWidth : split.clientHeight);
+  });
+
+  setRatio(node.ratio);
+  split.append(first, divider, second);
+  return split;
+}
+
+function redrawLayout(tab) {
+  tab.layoutElement.replaceChildren(layout(tab.root));
+  updateStatus();
+}
+
+function createPane(tab) {
+  const pane = new TerminalPane(tab.workspace, tab.nextPane++,
+    () => setActivePane(tab, pane),
+    () => closePane(tab, pane),
+    updateStatus);
+  terminals.set(pane.id, pane);
+  tab.panes.add(pane);
+  return pane;
+}
+
+function splitLayout(direction, first, second) {
+  return { direction, ratio: 0.5, first, second };
+}
+
+function openTab(workspace, preset) {
+  const layoutElement = document.createElement('div');
+  layoutElement.className = 'workspace-layout';
+  layoutElement.id = `tab-panel-${crypto.randomUUID()}`;
+  layoutElement.setAttribute('role', 'tabpanel');
+  layoutElement.setAttribute('aria-labelledby', `${layoutElement.id}-tab`);
+  terminalArea.append(layoutElement);
+  const tab = { workspace, layoutElement, number: workspace.nextTab++, nextPane: 1, panes: new Set() };
+  workspace.tabs.push(tab);
+  setTabCount(workspace);
+  activateTab(tab, false);
+
+  const count = { single: 1, right: 2, bottom: 2, grid: 4 }[preset];
+  const [first, second, third, fourth] = Array.from({ length: count }, () => createPane(tab));
+  switch (preset) {
+    case 'single':
+      tab.root = first;
+      break;
+    case 'grid':
+      tab.root = splitLayout('bottom',
+        splitLayout('right', first, second),
+        splitLayout('right', third, fourth));
+      break;
+    default:
+      tab.root = splitLayout(preset, first, second);
+  }
+  redrawLayout(tab);
+  for (const pane of tab.panes) pane.mount();
+  setActivePane(tab, first);
+  first.focus();
+}
+
+function addPane(tab, direction) {
+  const pane = createPane(tab);
+  const active = tab.activePane;
+  tab.root = updateLayout(tab.root, active, splitLayout(direction, active, pane));
+  redrawLayout(tab);
+  setActivePane(tab, pane);
+  pane.mount();
+  pane.focus();
+}
+
+function disposePane(tab, pane) {
+  terminals.delete(pane.id);
+  tab.panes.delete(pane);
+  pane.dispose();
+}
+
+function closePane(tab, pane) {
+  if (tab.panes.size === 1) {
+    closeTab(tab);
+    return;
+  }
+  disposePane(tab, pane);
+  tab.root = updateLayout(tab.root, pane, null);
+  if (tab.activePane === pane) setActivePane(tab, [...tab.panes].at(-1));
+  redrawLayout(tab);
+  tab.activePane.focus();
+}
+
+function setTabCount(workspace) {
+  workspace.count.textContent = String(workspace.tabs.length);
+  workspace.count.title = `${workspace.tabs.length} 個のタブ`;
+}
+
+function disposeTab(tab) {
+  for (const pane of tab.panes) disposePane(tab, pane);
+  tab.layoutElement.remove();
+}
+
+function closeTab(tab) {
+  const workspace = tab.workspace;
+  if (workspace.tabs.length === 1) {
+    closeWorkspace(workspace);
+    return;
+  }
+  const index = workspace.tabs.indexOf(tab);
+  workspace.tabs.splice(index, 1);
+  disposeTab(tab);
+  setTabCount(workspace);
+  const next = workspace.activeTab === tab
+    ? workspace.tabs[index] || workspace.tabs[index - 1]
+    : workspace.activeTab;
+  activateTab(next);
+}
+
+function closeWorkspace(workspace) {
+  if (workspace === workspaceDrag?.workspace) endWorkspaceDrag();
+  const order = [...workspaces.values()];
+  const index = order.indexOf(workspace);
+  workspaces.delete(workspace.key);
+  for (const tab of workspace.tabs) disposeTab(tab);
+  workspace.row.remove();
+  if (current === workspace) activate(order[index + 1] || order[index - 1]);
+  else saveOpenFolders();
+}
+
+async function refreshTree() {
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    await tree.refresh();
+    await tree.select(current?.path || '');
+  } catch {
+    showError('フォルダーツリーを読み込めませんでした。');
+  } finally {
+    refreshing = false;
+  }
+}
+
+api.onOpenFolder((directory, preset) => void initialized.then(() => enqueueFolder(directory, { preset })));
+api.onImportFolders(() => void initialized.then(importCmdFolders));
+api.onRefreshFolders(refreshTree);
+api.onCloseWorkspace(key => {
+  const workspace = workspaces.get(key);
+  if (workspace) closeWorkspace(workspace);
+});
+api.onTerminalData((id, data) => terminals.get(id)?.terminal.write(data));
+api.onTerminalExit((id, code) => terminals.get(id)?.stop(`終了 (${code})`));
+
+get('address-form').addEventListener('submit', event => {
+  event.preventDefault();
+  if (address.value.trim()) enqueueFolder(address.value, { relative: true });
+});
+address.addEventListener('input', clearError);
+get('app-menu').addEventListener('click', api.showAppMenu);
+get('split-right').addEventListener('click', () => addPane(current.activeTab, 'right'));
+get('split-bottom').addEventListener('click', () => addPane(current.activeTab, 'bottom'));
+get('add-cmd-tab').addEventListener('click', () => openTab(current, 'single'));
+workspaceList.addEventListener('pointermove', event => {
+  if (workspaceDrag?.pointerId !== event.pointerId) return;
+  if (!workspaceDrag.active) {
+    if (Math.hypot(event.clientX - workspaceDrag.x, event.clientY - workspaceDrag.y) < 6) return;
+    workspaceDrag.active = true;
+    workspaceList.setPointerCapture(event.pointerId);
+    workspaceDrag.workspace.row.classList.add('is-dragging');
+  }
+  workspaceDrag.x = event.clientX;
+  workspaceDrag.y = event.clientY;
+  cancelAnimationFrame(dragScrollFrame);
+  updateWorkspaceDrag();
+});
+workspaceList.addEventListener('pointerup', event => {
+  if (workspaceDrag?.pointerId !== event.pointerId) return;
+  const bounds = workspaceList.getBoundingClientRect();
+  if (workspaceDrag.active && insideWorkspaceList(event.clientX, event.clientY, bounds)) {
+    moveWorkspaceBefore(workspaceDrag.workspace, workspaceAtDrop(event.clientY));
+  }
+  endWorkspaceDrag();
+});
+workspaceList.addEventListener('pointercancel', endWorkspaceDrag);
+workspaceList.addEventListener('lostpointercapture', endWorkspaceDrag);
+workspaceList.addEventListener('pointerleave', () => {
+  if (!workspaceDrag?.active) endWorkspaceDrag();
+});
+tabList.addEventListener('keydown', event => {
+  if (!event.target.matches('[role=tab]')) return;
+  const tabs = current.tabs;
+  const index = tabs.indexOf(current.activeTab);
+  const next = {
+    ArrowLeft: tabs[(index - 1 + tabs.length) % tabs.length],
+    ArrowRight: tabs[(index + 1) % tabs.length],
+    Home: tabs[0],
+    End: tabs.at(-1),
+  }[event.key];
+  if (!next) return;
+  event.preventDefault();
+  activateTab(next, false);
+  get(`${next.layoutElement.id}-tab`).focus();
+});
+get('choose-folder').addEventListener('click', focusAddress);
+activate(undefined);
+void refreshTree();
+const initialized = api.initialize().then(async ({ folders, home, importFolders, saved }) => {
+  for (const directory of saved.folders) await enqueueFolder(directory, { silent: true, bulk: true });
+  if (current) activate(workspaces.get(folderKey(saved.active || '')) || current);
+  for (const directory of folders) await enqueueFolder(directory, { silent: true });
+  if (importFolders) await importCmdFolders();
+  else if (!current) await enqueueFolder(home);
+}).finally(() => {
+  restoring = false;
+  saveOpenFolders();
+});
