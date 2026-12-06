@@ -18,6 +18,7 @@ let openQueue = Promise.resolve();
 let workspaceDrag;
 let dragScrollFrame;
 let dropGuide;
+let appearance;
 let restoring = true;
 let importing = false;
 let refreshing = false;
@@ -371,7 +372,7 @@ function createPane(tab) {
   const pane = new TerminalPane(tab.workspace, tab.nextPane++,
     () => setActivePane(tab, pane),
     () => closePane(tab, pane),
-    updateStatus);
+    updateStatus, appearance);
   terminals.set(pane.id, pane);
   tab.panes.add(pane);
   return pane;
@@ -554,7 +555,8 @@ tabList.addEventListener('keydown', event => {
 get('choose-folder').addEventListener('click', focusAddress);
 activate(undefined);
 void refreshTree();
-const initialized = api.initialize().then(async ({ folders, home, importFolders, saved }) => {
+const initialized = api.initialize().then(async ({ folders, home, importFolders, saved, terminalAppearance }) => {
+  appearance = terminalAppearance;
   for (const directory of saved.folders) await enqueueFolder(directory, { silent: true, bulk: true });
   if (current) activate(workspaces.get(folderKey(saved.active || '')) || current);
   for (const directory of folders) await enqueueFolder(directory, { silent: true });

@@ -7,9 +7,11 @@ if (process.platform !== 'win32') throw new Error('Build the release on Windows.
 
 const require = createRequire(import.meta.url);
 const electron = require('electron');
+const mainFiles = ['main.cjs', 'preload.cjs', 'cmdn.ico', 'terminal-settings.cjs', 'windows-terminal-schemes.json',
+  'windows-terminal-license.txt'];
 const hash = createHash('sha256');
-for (const file of ['package.json', 'package-lock.json', 'scripts/package.mjs', 'src/main.cjs', 'src/preload.cjs',
-  'src/cmdn.ico', 'dist/index.html', 'dist/renderer.js', 'dist/renderer.css', 'dist/cmdn-folders.exe']) {
+for (const file of ['package.json', 'package-lock.json', 'scripts/package.mjs', ...mainFiles.map(file => `src/${file}`),
+  'dist/index.html', 'dist/renderer.js', 'dist/renderer.css', 'dist/cmdn-folders.exe']) {
   hash.update(await readFile(file));
 }
 const digest = hash.digest('hex');
@@ -34,9 +36,8 @@ await Promise.all([
   }),
   writeFile(path.join(app, 'package.json'), JSON.stringify({ name, version, description, main })),
   cp('dist', path.join(app, 'dist'), { recursive: true }),
-  copyFile('src/main.cjs', path.join(app, 'src', 'main.cjs')),
-  copyFile('src/preload.cjs', path.join(app, 'src', 'preload.cjs')),
-  copyFile('src/cmdn.ico', path.join(app, 'src', 'cmdn.ico')),
+  ...mainFiles.map(file => copyFile(`src/${file}`, path.join(app, 'src', file))),
+  cp('node_modules/jsonc-parser', path.join(app, 'node_modules', 'jsonc-parser'), { recursive: true }),
   copyFile('node_modules/node-pty/package.json', path.join(pty, 'package.json')),
   copyFile('node_modules/node-pty/LICENSE', path.join(pty, 'LICENSE')),
   cp('node_modules/node-pty/lib', path.join(pty, 'lib'), {

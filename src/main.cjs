@@ -1,10 +1,12 @@
-const { app, BrowserWindow, Menu, Tray, clipboard, dialog, ipcMain } = require('electron');
+const { app, BrowserWindow, Menu, Tray, clipboard, dialog, ipcMain, nativeTheme } = require('electron');
 const { execFile } = require('node:child_process');
 const { mkdirSync, readFileSync, renameSync, writeFileSync } = require('node:fs');
 const { readdir, stat } = require('node:fs/promises');
+const { release } = require('node:os');
 const path = require('node:path');
 const { promisify } = require('node:util');
 const pty = require('node-pty');
+const { readTerminalAppearance } = require('./terminal-settings.cjs');
 
 const exec = promisify(execFile);
 const home = app.getPath('home');
@@ -299,11 +301,17 @@ if (!app.requestSingleInstanceLock(launch)) {
   app.on('before-quit', () => { quitting = true; });
 
   app.whenReady().then(() => {
-    handle('app:initialize', () => {
+    const appearance = readTerminalAppearance(nativeTheme.shouldUseDarkColors, Number(release().split('.')[2]))
+      .catch(error => {
+        console.warn('Could not read Windows terminal appearance', error);
+        return {};
+      });
+    handle('app:initialize', async () => {
+      const terminalAppearance = await appearance;
       rendererReady = true;
       const importFolders = pendingImport;
       pendingImport = false;
-      return { folders: pendingFolders.splice(0), home, importFolders, saved: readWorkspaceState() };
+      return { folders: pendingFolders.splice(0), home, importFolders, saved: readWorkspaceState(), terminalAppearance };
     });
     handle('folder:roots', folderRoots);
     handle('folder:list', listFolders);

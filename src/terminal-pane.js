@@ -2,7 +2,7 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { icon, iconButton } from './icons.js';
 
-const theme = {
+const defaultTheme = {
   background: '#101721', foreground: '#dde7f2', cursor: '#80bdff', cursorAccent: '#101721',
   selectionBackground: '#315479', black: '#1c2837', red: '#f07d86', green: '#81cb9e',
   yellow: '#e8bc7f', blue: '#82b6fa', magenta: '#c3a6ed', cyan: '#78cad9', white: '#dce5ee',
@@ -11,7 +11,7 @@ const theme = {
 };
 
 export class TerminalPane {
-  constructor(workspace, number, onFocus, onClose, onUpdate) {
+  constructor(workspace, number, onFocus, onClose, onUpdate, appearance = {}) {
     this.workspace = workspace;
     this.number = number;
     this.id = crypto.randomUUID();
@@ -50,10 +50,17 @@ export class TerminalPane {
       if (!event.target.closest('button')) this.focus();
     });
 
+    const theme = { ...defaultTheme, ...appearance.theme };
+    theme.cursorAccent = theme.background;
+    surface.style.setProperty('--console-background', theme.background);
+    const fallbackFont = 'Cascadia Mono, Consolas, Yu Gothic UI, monospace';
+    const fontFamily = typeof appearance.fontFace === 'string' && appearance.fontFace.trim()
+      ? `${JSON.stringify(appearance.fontFace)}, ${fallbackFont}`
+      : fallbackFont;
     this.terminal = new Terminal({
       theme,
-      fontFamily: 'Cascadia Mono, Consolas, Yu Gothic UI, monospace',
-      fontSize: 14,
+      fontFamily,
+      fontSize: appearance.fontSize || 14,
       lineHeight: 1.16,
       cursorBlink: true,
       scrollback: 7000,

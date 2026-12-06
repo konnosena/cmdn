@@ -133,7 +133,7 @@ svg { width: 17px; height: 17px; display: block; flex: none; }
 .pane-title svg { width: 15px; height: 15px; color: var(--blue); }
 .pane-status { margin-left: auto; overflow: hidden; color: var(--secondary); white-space: nowrap; font-size: 11px; }
 .pane-header .icon-button { width: 22px; height: 22px; }
-.pane-surface { position: relative; flex: 1; min-height: 0; }
+.pane-surface { position: relative; flex: 1; min-height: 0; background: var(--console-background, var(--terminal)); }
 .terminal-host { position: absolute; inset: 8px 5px 5px 10px; overflow: hidden; }
 .terminal-host .xterm { height: 100%; }
 .terminal-host .xterm-viewport { scrollbar-width: thin; scrollbar-color: #485a71 transparent; }

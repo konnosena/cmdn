@@ -12,6 +12,7 @@
     "unregister": "node scripts/register.mjs --remove"
   },
   "dependencies": {
+    "jsonc-parser": "3.3.1",
     "node-pty": "1.1.0"
   },
   "devDependencies": {
