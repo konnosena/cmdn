@@ -29,16 +29,33 @@ svg { width: 17px; height: 17px; display: block; flex: none; }
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 0 155px 0 12px;
+  padding-left: 12px;
   border-bottom: 1px solid var(--line);
   background: var(--bar);
-  -webkit-app-region: drag;
   user-select: none;
 }
 .brand { display: flex; align-items: center; gap: 7px; font-size: 15px; font-weight: 650; }
 #brand-icon { display: grid; place-items: center; width: 27px; height: 24px; border: 1px solid #42668d; border-radius: 5px; background: #203752; color: #a7d2ff; }
-#brand-icon svg { width: 17px; height: 17px; }
-.app-menu-button { display: inline-flex; flex: none; align-items: center; gap: 4px; height: 28px; padding: 0 6px; border-radius: 4px; font-size: 12px; -webkit-app-region: no-drag; }
+#brand-icon svg { width: 17px; height: 17px; pointer-events: none; }
+.window-drag-space { flex: 1; }
+.window-actions { display: flex; align-self: stretch; }
+.window-actions button { display: grid; place-items: center; width: 46px; padding: 0; }
+.window-actions button:hover { background: #ffffff10; }
+.window-actions [data-window-action=close]:hover { background: #c42b1c; }
+.window-actions span { display: block; width: 10px; }
+.window-actions [data-window-action=minimize] span { border-top: 1px solid; }
+.window-actions [data-window-action=maximize] span { height: 10px; border: 1px solid; }
+.window-actions [data-window-action=close] span { position: relative; height: 10px; }
+.window-actions [data-window-action=close] span::before,
+.window-actions [data-window-action=close] span::after {
+  content: '';
+  position: absolute;
+  inset: 50% -2px auto;
+  border-top: 1px solid;
+  transform: rotate(45deg);
+}
+.window-actions [data-window-action=close] span::after { transform: rotate(-45deg); }
+.app-menu-button { display: inline-flex; flex: none; align-items: center; gap: 4px; height: 28px; padding: 0 6px; border-radius: 4px; font-size: 12px; }
 .app-menu-button:hover { background: #ffffff10; }
 .app-menu-button svg { width: 14px; height: 14px; color: var(--secondary); }
 .address {
@@ -51,7 +68,6 @@ svg { width: 17px; height: 17px; display: block; flex: none; }
   border: 1px solid #344358;
   border-radius: 6px;
   background: #111923;
-  -webkit-app-region: no-drag;
 }
 .address:focus-within { border-color: #6b9dd5; }
 .address:has([aria-invalid=true]) { border-color: #ec8b93; }

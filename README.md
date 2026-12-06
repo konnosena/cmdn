@@ -17,7 +17,7 @@ Windowsのフォルダーごとにコマンド プロンプトを開けるデス
 
 ## ビルドと登録
 
-ビルドには Windows 10 / 11（64ビット）、Node.js 22.12 以降、Rust 1.95 以降、MSVC ビルドツールが必要です。
+ビルドには Windows 10 / 11（64ビット）、Node.js 22.12 以降、Rust 1.97 以降、MSVC ビルドツールが必要です。実行には [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) を使います。
 
 ```powershell
 npm.cmd ci
@@ -25,4 +25,6 @@ npm.cmd run package
 npm.cmd run register
 ```
 
-`register` は実行ファイルをユーザーのプログラムフォルダーにコピーし、現在のWindowsユーザーに `cmdn` を登録します。登録は `npm.cmd run unregister` で解除できます。
+`package` が生成する配布フォルダーには、単体で起動できる `cmdn.exe` が入ります。登録せずにビルドして起動するには `npm.cmd start` を使います。
+
+`register` は実行ファイルをユーザーのプログラムフォルダーにコピーし、現在のWindowsユーザーに `cmdn` を登録します。登録は `npm.cmd run unregister` で解除できます。旧版が起動中は、エクスプローラーからの `cmdn` はそのウィンドウを使います。旧版を終了した後の起動で新しい版に切り替わり、保存済みのフォルダー、タブ、分割が復元されます。

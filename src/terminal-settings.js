@@ -1,37 +1,11 @@
-const { execFile } = require('node:child_process');
-const { readFile } = require('node:fs/promises');
-const path = require('node:path');
-const { promisify } = require('node:util');
-const { parse } = require('jsonc-parser');
-const schemes = require('./windows-terminal-schemes.json');
+import { parse } from 'jsonc-parser';
+import schemes from './windows-terminal-schemes.json';
 
-const exec = promisify(execFile);
 const commandPrompt = '{0caa0dad-35be-5f56-a8ff-afceeeaa6101}';
-const defaultHost = '{00000000-0000-0000-0000-000000000000}';
-const windowsTerminal = '{e12cff52-a866-4c77-9a90-f570a7aa2c6b}';
-const windowsTerminalPreview = '{86633f1f-6454-40ec-89ce-da4eba977ee2}';
 const consolePalette = [
   'black', 'blue', 'green', 'cyan', 'red', 'magenta', 'yellow', 'white',
   'brightBlack', 'brightBlue', 'brightGreen', 'brightCyan', 'brightRed', 'brightMagenta', 'brightYellow', 'brightWhite',
 ];
-
-const registryScript = String.raw`
-  [Console]::OutputEncoding = [Text.Encoding]::UTF8
-  $title = ($env:SystemRoot + '\System32\cmd.exe').Replace('\', '_')
-  $keys = @('HKCU:\Console', 'HKCU:\Console\cmd.exe', 'HKCU:\Console\%SystemRoot%_System32_cmd.exe', ('HKCU:\Console\' + $title))
-  $fields = @('ScreenColors', 'DefaultForeground', 'DefaultBackground', 'CursorColor', 'FaceName', 'FontSize')
-  $fields += 0..15 | ForEach-Object { 'ColorTable{0:D2}' -f $_ }
-  $values = @{}
-  foreach ($key in $keys) {
-    $entry = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
-    foreach ($field in $fields) {
-      if ($null -ne $entry.$field) { $values[$field] = $entry.$field }
-    }
-  }
-  $startup = Get-ItemProperty -LiteralPath 'HKCU:\Console\%%Startup' -ErrorAction SilentlyContinue
-  $values['host'] = $startup.DelegationTerminal
-  ConvertTo-Json -InputObject $values -Compress
-`;
 
 function hexColor(value) {
   return typeof value === 'string' && /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(value) ? value : undefined;
@@ -68,25 +42,6 @@ function consoleAppearance(registry) {
   return { theme, fontFace, fontSize: (registry.FontSize >>> 16) || undefined };
 }
 
-async function readTerminalSettings(host) {
-  const local = process.env.LOCALAPPDATA;
-  if (!local) return undefined;
-  const locations = host === windowsTerminalPreview
-    ? ['Packages/Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe/LocalState/settings.json']
-    : ['Packages/Microsoft.WindowsTerminal_8wekyb3d8bbwe/LocalState/settings.json', 'Microsoft/Windows Terminal/settings.json'];
-  for (const location of locations) {
-    try {
-      const text = await readFile(path.join(local, location), 'utf8');
-      const errors = [];
-      const settings = parse(text.replace(/^\uFEFF/, ''), errors, { allowTrailingComma: true });
-      if (!errors.length && settings && typeof settings === 'object') return settings;
-    } catch {
-      // Try the other installation location if this one has no readable settings.
-    }
-  }
-  return undefined;
-}
-
 function terminalAppearance(settings, dark) {
   const profiles = settings.profiles || {};
   const list = Array.isArray(profiles) ? profiles : Array.isArray(profiles.list) ? profiles.list : [];
@@ -110,17 +65,11 @@ function terminalAppearance(settings, dark) {
   return { theme, fontFace, fontSize };
 }
 
-async function readTerminalAppearance(dark, build) {
-  const powershell = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  const registry = await exec(powershell, ['-NoProfile', '-NonInteractive', '-Command', registryScript], {
-    windowsHide: true, timeout: 3000,
-  }).then(({ stdout }) => JSON.parse(stdout)).catch(() => ({}));
-  const host = typeof registry.host === 'string' ? registry.host.toLowerCase() : defaultHost;
-  if (host === windowsTerminal || host === windowsTerminalPreview || (host === defaultHost && build >= 22621)) {
-    const settings = await readTerminalSettings(host);
-    if (settings) return terminalAppearance(settings, dark);
+export function readTerminalAppearance({ registry, settings, dark }) {
+  for (const text of settings) {
+    const errors = [];
+    const config = parse(text.replace(/^\uFEFF/, ''), errors, { allowTrailingComma: true });
+    if (!errors.length && config && typeof config === 'object') return terminalAppearance(config, dark);
   }
   return consoleAppearance(registry);
 }
-
-module.exports = { readTerminalAppearance };

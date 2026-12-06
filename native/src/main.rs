@@ -1,78 +1,373 @@
-use std::{error::Error, ffi::OsString, io};
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+mod appearance;
+mod folders;
+mod terminal;
 
-fn stays_open(arguments: &[OsString]) -> bool {
-    if arguments.is_empty() {
-        return false;
+use std::{env, fs, io::Write, path::PathBuf, ptr, sync::Mutex};
+
+use serde::Serialize;
+use serde_json::Value;
+use tauri::{
+    AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    WindowEvent,
+    menu::{MenuBuilder, MenuEvent},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    webview::NewWindowResponse,
+    window::Color,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MessageBoxW,
+};
+
+use crate::{appearance::Appearance, folders::*, terminal::*};
+
+struct Workspace {
+    profile: PathBuf,
+    system: PathBuf,
+    launch: Mutex<Launch>,
+    saved_revision: Mutex<u64>,
+    terminals: Terminals,
+}
+
+#[derive(Default)]
+struct Launch {
+    ready: bool,
+    folders: Vec<String>,
+    import: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InitialState {
+    folders: Vec<String>,
+    home: PathBuf,
+    import_folders: bool,
+    saved: Value,
+    appearance: Appearance,
+}
+
+#[derive(Clone, Serialize)]
+struct OpenFolder {
+    directory: String,
+    preset: Option<&'static str>,
+}
+
+fn launch_request(launch: &mut Launch, app: Option<&AppHandle>, args: &[String], cwd: String) {
+    if args.iter().any(|arg| arg == "--import-cmd-folders") {
+        if let Some(app) = app {
+            let _ = app.emit("import-folders", ());
+        } else {
+            launch.import = true;
+        }
+    } else {
+        let directory = args
+            .iter()
+            .find_map(|arg| arg.strip_prefix("--folder="))
+            .filter(|arg| !arg.is_empty())
+            .map(str::to_owned)
+            .unwrap_or(cwd);
+        if let Some(app) = app {
+            let _ = app.emit(
+                "open-folder",
+                OpenFolder {
+                    directory,
+                    preset: None,
+                },
+            );
+        } else {
+            launch.folders.push(directory);
+        }
     }
-    // The first /C or /K determines what cmd does. Later arguments belong to the command.
-    for argument in arguments.iter().skip(1) {
-        match argument.to_string_lossy().get(..2) {
-            Some(option) if option.eq_ignore_ascii_case("/c") => return false,
-            Some(option) if option.eq_ignore_ascii_case("/k") => return true,
+}
+
+#[tauri::command]
+async fn initialize(
+    window: WebviewWindow,
+    state: State<'_, Workspace>,
+) -> Result<InitialState, String> {
+    let appearance = appearance::read(&state.system);
+    let saved = fs::read(state.profile.join("open-folders.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(Value::Null);
+    let home = window
+        .path()
+        .home_dir()
+        .map_err(|error| error.to_string())?;
+    let (folders, import_folders) = {
+        let mut launch = state.launch.lock().unwrap();
+        launch.ready = true;
+        (
+            std::mem::take(&mut launch.folders),
+            std::mem::take(&mut launch.import),
+        )
+    };
+    let _ = window.show();
+    Ok(InitialState {
+        folders,
+        home,
+        import_folders,
+        saved,
+        appearance,
+    })
+}
+
+#[tauri::command]
+fn save_workspaces(
+    state: State<'_, Workspace>,
+    snapshot: Value,
+    revision: u64,
+) -> Result<(), String> {
+    fn save(profile: &std::path::Path, snapshot: &Value) -> Result<(), Box<dyn std::error::Error>> {
+        fs::create_dir_all(profile)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(profile)?;
+        serde_json::to_writer(temporary.as_file_mut(), snapshot)?;
+        temporary.flush()?;
+        temporary.persist(profile.join("open-folders.json"))?;
+        Ok(())
+    }
+    let mut latest = state.saved_revision.lock().unwrap();
+    if revision > *latest {
+        save(&state.profile, &snapshot).map_err(|error| error.to_string())?;
+        *latest = revision;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn read_clipboard() -> String {
+    arboard::Clipboard::new()
+        .and_then(|mut clipboard| clipboard.get_text())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn write_clipboard(text: String) -> Result<(), String> {
+    arboard::Clipboard::new()
+        .and_then(|mut clipboard| clipboard.set_text(text))
+        .map_err(|error| error.to_string())
+}
+
+const PRESETS: [(&str, &str); 4] = [
+    ("single", "cmdを1つ開く"),
+    ("right", "cmdを2分割で開く（左右）"),
+    ("bottom", "cmdを2分割で開く（上下）"),
+    ("grid", "cmdを4分割で開く（縦横）"),
+];
+
+#[tauri::command]
+fn show_menu(window: WebviewWindow, kind: &str, target: Option<String>) -> Result<(), String> {
+    let menu = match (kind, target) {
+        ("folder", Some(path)) => PRESETS
+            .iter()
+            .fold(MenuBuilder::new(&window), |builder, (id, label)| {
+                builder.text(format!("folder-{id}:{path}"), *label)
+            }),
+        ("workspace", Some(key)) => {
+            MenuBuilder::new(&window).text(format!("close-workspace:{key}"), "閉じる")
+        }
+        ("app", _) => MenuBuilder::new(&window)
+            .text("import-folders", "外部cmdのフォルダーを追加")
+            .text("refresh-folders", "フォルダーツリーを更新"),
+        _ => return Err("Unknown menu".into()),
+    };
+    menu.build()
+        .and_then(|menu| window.popup_menu(&menu))
+        .map_err(|error| error.to_string())
+}
+
+fn show_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn quit(app: &AppHandle) {
+    let state = app.state::<Workspace>();
+    if !state.terminals.is_empty() {
+        let text: Vec<u16> = "開いているすべてのcmdを終了します。\0"
+            .encode_utf16()
+            .collect();
+        let title: Vec<u16> = "cmdnを終了しますか？\0".encode_utf16().collect();
+        let owner = app
+            .get_webview_window("main")
+            .filter(|window| window.is_visible().unwrap_or(false))
+            .and_then(|window| window.hwnd().ok())
+            .map_or(ptr::null_mut(), |handle| handle.0);
+        let choice = unsafe {
+            MessageBoxW(
+                owner,
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+            )
+        };
+        if choice != IDYES {
+            return;
+        }
+    }
+    app.exit(0);
+}
+
+fn menu_event(app: &AppHandle, event: MenuEvent) {
+    let id = event.id().as_ref();
+    if let Some((kind, value)) = id.split_once(':') {
+        if kind == "close-workspace" {
+            let _ = app.emit("close-workspace", value);
+        } else if let Some((preset, _)) = PRESETS
+            .iter()
+            .find(|(preset, _)| kind.strip_prefix("folder-") == Some(*preset))
+        {
+            let _ = app.emit(
+                "open-folder",
+                OpenFolder {
+                    directory: value.into(),
+                    preset: Some(preset),
+                },
+            );
+        }
+    } else {
+        match id {
+            "tray-show" => show_window(app),
+            "tray-quit" => quit(app),
+            "import-folders" | "refresh-folders" => {
+                let _ = app.emit(id, ());
+            }
             _ => {}
         }
     }
-    true
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
-    let mut system = System::new()?;
-    let current_pid = Pid::from_u32(std::process::id());
-    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
-    let current = system
-        .process(current_pid)
-        .ok_or("Missing current process")?;
-    let session = current.session_id().ok_or("Missing Windows session")?;
-    let app_pid = current.parent();
-    let mut shells: Vec<_> = system
-        .processes()
-        .values()
-        .filter(|shell| {
-            shell.name().eq_ignore_ascii_case("cmd.exe") && shell.session_id() == Some(session)
-        })
-        .filter(|shell| {
-            shell.parent() != app_pid
-                && !shell
-                    .parent()
-                    .and_then(|pid| system.process(pid))
-                    .is_some_and(|parent| parent.name().eq_ignore_ascii_case("cmdn.exe"))
-        })
-        .map(|shell| shell.pid())
-        .collect();
-    shells.push(current_pid);
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&shells),
-        true,
-        ProcessRefreshKind::nothing().with_user(UpdateKind::Always),
-    );
-    let owner = system
-        .process(current_pid)
-        .and_then(|process| process.user_id().cloned())
-        .ok_or("Missing current user")?;
-    shells.retain(|pid| {
-        system.process(*pid).is_some_and(|shell| {
-            shell.name().eq_ignore_ascii_case("cmd.exe") && shell.user_id() == Some(&owner)
-        })
-    });
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&shells),
-        true,
-        ProcessRefreshKind::nothing()
-            .with_cmd(UpdateKind::Always)
-            .with_cwd(UpdateKind::Always),
-    );
+#[tauri::command]
+fn window_action(window: WebviewWindow, action: &str) -> Result<(), String> {
+    let result = match action {
+        "minimize" => window.minimize(),
+        "maximize" => {
+            if window.is_maximized().unwrap_or(false) {
+                window.unmaximize()
+            } else {
+                window.maximize()
+            }
+        }
+        "close" => window.hide(),
+        _ => return Err("Unknown window action".into()),
+    };
+    result.map_err(|error| error.to_string())
+}
 
-    let mut folders: Vec<_> = shells
-        .into_iter()
-        .filter_map(|pid| system.process(pid))
-        .filter(|shell| shell.name().eq_ignore_ascii_case("cmd.exe") && stays_open(shell.cmd()))
-        .filter_map(|shell| shell.cwd().filter(|path| path.is_absolute()))
-        .filter_map(|path| path.to_str())
-        .collect();
-    folders.sort_unstable();
-    folders.dedup();
-    serde_json::to_writer(io::stdout().lock(), &folders)?;
-    Ok(())
+fn main() {
+    // Electron and Tauri use different instance locks. Hand off Explorer launches
+    // until the user's previous terminal workspace has finished.
+    if forward_to_legacy_install() {
+        return;
+    }
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            if let Some(state) = app.try_state::<Workspace>() {
+                let mut launch = state.launch.lock().unwrap();
+                let listener = launch.ready.then_some(app);
+                launch_request(&mut launch, listener, &args, cwd);
+                drop(launch);
+                show_window(app);
+            }
+        }))
+        .setup(|app| {
+            let system = PathBuf::from(env::var_os("SystemRoot").ok_or("Missing SystemRoot")?)
+                .join("System32");
+            let roaming = env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .unwrap_or(app.path().data_dir()?);
+            let profile = roaming.join("cmdn").join("workspace");
+            let mut launch = Launch::default();
+            launch_request(
+                &mut launch,
+                None,
+                &env::args().collect::<Vec<_>>(),
+                env::current_dir()?.to_string_lossy().into_owned(),
+            );
+            app.manage(Workspace {
+                profile,
+                system,
+                launch: Mutex::new(launch),
+                saved_revision: Mutex::new(0),
+                terminals: Terminals::default(),
+            });
+
+            let menu = MenuBuilder::new(app)
+                .text("tray-show", "cmdnを開く")
+                .separator()
+                .text("tray-quit", "cmdnを終了")
+                .build()?;
+            TrayIconBuilder::new()
+                .icon(
+                    app.default_window_icon()
+                        .ok_or("Missing cmdn icon")?
+                        .clone(),
+                )
+                .tooltip("cmdn")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_tray_icon_event(|tray, event| {
+                    if matches!(
+                        event,
+                        TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        }
+                    ) {
+                        show_window(tray.app_handle());
+                    }
+                })
+                .build(app)?;
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                .title("cmdn")
+                .inner_size(1360., 830.)
+                .min_inner_size(920., 540.)
+                .background_color(Color(17, 24, 33, 255))
+                .decorations(false)
+                .shadow(true)
+                .visible(false)
+                .drag_and_drop(false)
+                .browser_accelerator_keys(false)
+                .on_navigation(|url| {
+                    url.scheme() == "http" && url.host_str() == Some("tauri.localhost")
+                })
+                .on_new_window(|_, _| NewWindowResponse::Deny)
+                .build()?;
+            Ok(())
+        })
+        .on_menu_event(menu_event)
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            initialize,
+            folder_roots,
+            folder_list,
+            folder_resolve,
+            external_folders,
+            show_menu,
+            save_workspaces,
+            terminal_create,
+            terminal_write,
+            terminal_resize,
+            terminal_close,
+            read_clipboard,
+            write_clipboard,
+            window_action,
+        ])
+        .build(tauri::generate_context!())
+        .expect("Could not start cmdn");
+    app.run(|app, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            app.state::<Workspace>().terminals.close_all();
+        }
+    });
 }

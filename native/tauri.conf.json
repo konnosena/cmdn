@@ -1,0 +1,16 @@
+{
+  "productName": "cmdn",
+  "version": "1.0.0",
+  "identifier": "cmdn.workspace",
+  "build": {
+    "frontendDist": "../dist/web"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": []
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["../src/cmdn.ico"]
+  }
+}

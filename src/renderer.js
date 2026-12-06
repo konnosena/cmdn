@@ -1,5 +1,6 @@
 import '@xterm/xterm/css/xterm.css';
 import './style.css';
+import './tauri.js';
 import { FolderTree, folderKey, folderName } from './folder-tree.js';
 import { icon, iconButton } from './icons.js';
 import { TerminalPane } from './terminal-pane.js';

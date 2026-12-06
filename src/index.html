@@ -3,19 +3,25 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src ipc: http://ipc.localhost">
   <title>cmdn</title>
   <link rel="stylesheet" href="renderer.css">
 </head>
 <body>
-  <header class="app-bar">
-    <div class="brand"><span id="brand-icon"></span><span>cmdn</span></div>
+  <header class="app-bar" data-tauri-drag-region>
+    <div class="brand" data-tauri-drag-region><span id="brand-icon" data-tauri-drag-region></span><span data-tauri-drag-region>cmdn</span></div>
     <button id="app-menu" class="app-menu-button" type="button" aria-haspopup="menu">メニュー</button>
     <form id="address-form" class="address">
       <span id="address-icon"></span>
       <input id="address" aria-label="フォルダーのパス" placeholder="フォルダーのパス" autocomplete="off" spellcheck="false">
       <button id="address-go" class="icon-button" type="submit" aria-label="パスを開く" title="パスを開く"></button>
     </form>
+    <div class="window-drag-space" data-tauri-drag-region></div>
+    <div class="window-actions">
+      <button type="button" data-window-action="minimize" aria-label="最小化" title="最小化"><span></span></button>
+      <button type="button" data-window-action="maximize" aria-label="最大化・元に戻す" title="最大化・元に戻す"><span></span></button>
+      <button type="button" data-window-action="close" aria-label="タスクトレイに格納" title="タスクトレイに格納"><span></span></button>
+    </div>
   </header>
   <main class="app-columns">
     <aside class="sidebar explorer" aria-label="エクスプローラー">
