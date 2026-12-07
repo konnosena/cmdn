@@ -168,6 +168,8 @@ fn show_menu(window: WebviewWindow, kind: &str, target: Option<String>) -> Resul
             MenuBuilder::new(&window).text(format!("close-workspace:{key}"), "閉じる")
         }
         ("app", _) => MenuBuilder::new(&window)
+            .text("terminal-appearance", "cmdの表示設定")
+            .separator()
             .text("import-folders", "外部cmdのフォルダーを追加")
             .text("refresh-folders", "フォルダーツリーを更新"),
         _ => return Err("Unknown menu".into()),
@@ -233,7 +235,7 @@ fn menu_event(app: &AppHandle, event: MenuEvent) {
         match id {
             "tray-show" => show_window(app),
             "tray-quit" => quit(app),
-            "import-folders" | "refresh-folders" => {
+            "terminal-appearance" | "import-folders" | "refresh-folders" => {
                 let _ = app.emit(id, ());
             }
             _ => {}

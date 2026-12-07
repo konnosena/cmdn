@@ -9,7 +9,7 @@
 </head>
 <body>
   <header class="app-bar" data-tauri-drag-region>
-    <div class="brand" data-tauri-drag-region><span id="brand-icon" data-tauri-drag-region></span><span data-tauri-drag-region>cmdn</span></div>
+    <button id="toggle-explorer" class="icon-button" type="button" aria-controls="explorer" aria-expanded="true" aria-label="エクスプローラーを隠す" title="エクスプローラーを隠す" disabled></button>
     <button id="app-menu" class="app-menu-button" type="button" aria-haspopup="menu">メニュー</button>
     <form id="address-form" class="address">
       <span id="address-icon"></span>
@@ -24,7 +24,7 @@
     </div>
   </header>
   <main class="app-columns">
-    <aside class="sidebar explorer" aria-label="エクスプローラー">
+    <aside id="explorer" class="sidebar explorer" aria-label="エクスプローラー">
       <div id="folder-tree" class="sidebar-content"></div>
     </aside>
     <aside class="sidebar workspaces" aria-label="開いているフォルダー">
@@ -51,6 +51,38 @@
     <div id="notice" class="notice" role="status"></div>
     <div id="terminal-status" class="terminal-status"></div>
   </footer>
+  <dialog id="terminal-appearance" aria-labelledby="terminal-appearance-title">
+    <form id="terminal-appearance-form" autocomplete="off">
+      <h2 id="terminal-appearance-title">cmdの表示設定</h2>
+      <div class="appearance-fields">
+        <label for="terminal-font-face">フォント</label>
+        <input id="terminal-font-face" name="fontFace" maxlength="128" placeholder="Windowsに合わせる" list="terminal-fonts">
+        <datalist id="terminal-fonts">
+          <option value="Cascadia Mono"></option>
+          <option value="Cascadia Code"></option>
+          <option value="Consolas"></option>
+          <option value="MS Gothic"></option>
+        </datalist>
+        <label for="terminal-font-size">文字サイズ（px）</label>
+        <input id="terminal-font-size" name="fontSize" type="number" min="8" max="48" placeholder="Windowsに合わせる">
+        <label for="terminal-scheme">配色</label>
+        <select id="terminal-scheme" name="scheme">
+          <option value="">Windowsに合わせる</option>
+        </select>
+        <label for="terminal-cursor">カーソル</label>
+        <select id="terminal-cursor" name="cursorStyle">
+          <option value="block">ブロック</option>
+          <option value="bar">縦線</option>
+          <option value="underline">下線</option>
+        </select>
+      </div>
+      <div class="appearance-actions">
+        <button class="toolbar-button" type="reset">既定値に戻す</button>
+        <button id="cancel-terminal-appearance" class="toolbar-button" type="button">キャンセル</button>
+        <button class="toolbar-button appearance-apply" type="submit">適用</button>
+      </div>
+    </form>
+  </dialog>
   <script defer src="renderer.js"></script>
 </body>
 </html>

@@ -4,11 +4,16 @@ import './tauri.js';
 import { FolderTree, folderKey, folderName } from './folder-tree.js';
 import { icon, iconButton } from './icons.js';
 import { TerminalPane } from './terminal-pane.js';
+import { readAppearancePreferences, resolveTerminalAppearance, terminalSchemes } from './terminal-settings.js';
 
 const api = window.cmdn;
 const get = id => document.getElementById(id);
 const address = get('address');
 const notice = get('notice');
+const explorer = get('explorer');
+const explorerToggle = get('toggle-explorer');
+const appearanceDialog = get('terminal-appearance');
+const appearanceForm = get('terminal-appearance-form');
 const terminalArea = get('terminal-area');
 const tabList = get('cmd-tabs');
 const workspaceList = get('workspace-list');
@@ -19,7 +24,8 @@ let openQueue = Promise.resolve();
 let workspaceDrag;
 let dragScrollFrame;
 let dropGuide;
-let appearance;
+let windowsAppearance;
+let appearancePreferences;
 let restoring = true;
 let importing = false;
 let refreshing = false;
@@ -27,11 +33,31 @@ let refreshing = false;
 const tree = new FolderTree(get('folder-tree'), showError);
 
 for (const [id, glyph] of Object.entries({
-  'brand-icon': 'terminal', 'address-icon': 'folder', 'address-go': 'arrow',
-  'app-menu': 'menu', 'empty-icon': 'terminal',
+  'address-icon': 'folder', 'address-go': 'arrow',
+  'toggle-explorer': 'sidebar', 'app-menu': 'menu', 'empty-icon': 'terminal',
   'split-right': 'right', 'split-bottom': 'bottom', 'add-cmd-tab': 'plus',
 })) {
   get(id).prepend(icon(glyph));
+}
+
+for (const scheme of terminalSchemes) {
+  appearanceForm.elements.scheme.add(new Option(scheme, scheme));
+}
+
+function setExplorerVisible(visible) {
+  const label = visible ? 'エクスプローラーを隠す' : 'エクスプローラーを表示';
+  explorer.hidden = !visible;
+  explorerToggle.setAttribute('aria-expanded', String(visible));
+  explorerToggle.setAttribute('aria-label', label);
+  explorerToggle.title = label;
+}
+
+function openTerminalAppearance() {
+  if (appearanceDialog.open) return;
+  for (const [name, value] of Object.entries(appearancePreferences)) {
+    appearanceForm.elements.namedItem(name).value = value ?? '';
+  }
+  appearanceDialog.showModal();
 }
 
 function setNotice(message, kind = '') {
@@ -234,7 +260,7 @@ function saveWorkspaceLayout() {
       layout: serializeLayout(tab.root),
     })),
   }));
-  api.saveWorkspaces({ folders, active: current?.path });
+  api.saveWorkspaces({ folders, active: current?.path, explorerVisible: !explorer.hidden, appearancePreferences });
 }
 
 function activate(workspace, focus = true, reveal = true) {
@@ -405,7 +431,7 @@ function createPane(tab, number = tab.nextPane) {
   const pane = new TerminalPane(tab.workspace, number,
     () => setActivePane(tab, pane),
     () => closePane(tab, pane),
-    updateStatus, appearance);
+    updateStatus, resolveTerminalAppearance(windowsAppearance, appearancePreferences));
   terminals.set(pane.id, pane);
   tab.panes.add(pane);
   return pane;
@@ -549,6 +575,7 @@ async function refreshTree() {
 api.onOpenFolder((directory, preset) => void initialized.then(() => enqueueFolder(directory, { preset })));
 api.onImportFolders(() => void initialized.then(importCmdFolders));
 api.onRefreshFolders(refreshTree);
+api.onTerminalAppearance(() => void initialized.then(openTerminalAppearance));
 api.onCloseWorkspace(key => {
   const workspace = workspaces.get(key);
   if (workspace) closeWorkspace(workspace);
@@ -561,7 +588,26 @@ get('address-form').addEventListener('submit', event => {
   if (address.value.trim()) enqueueFolder(address.value, { relative: true });
 });
 address.addEventListener('input', clearError);
+explorerToggle.addEventListener('click', () => {
+  setExplorerVisible(explorer.hidden);
+  saveWorkspaceLayout();
+});
 get('app-menu').addEventListener('click', api.showAppMenu);
+get('cancel-terminal-appearance').addEventListener('click', () => appearanceDialog.close());
+appearanceForm.addEventListener('submit', event => {
+  event.preventDefault();
+  const fields = appearanceForm.elements;
+  appearancePreferences = readAppearancePreferences({
+    fontFace: fields.fontFace.value,
+    fontSize: fields.fontSize.valueAsNumber,
+    scheme: fields.scheme.value,
+    cursorStyle: fields.cursorStyle.value,
+  });
+  const appearance = resolveTerminalAppearance(windowsAppearance, appearancePreferences);
+  for (const pane of terminals.values()) pane.applyAppearance(appearance);
+  saveWorkspaceLayout();
+  appearanceDialog.close();
+});
 get('split-right').addEventListener('click', () => addPane(current.activeTab, 'right'));
 get('split-bottom').addEventListener('click', () => addPane(current.activeTab, 'bottom'));
 get('add-cmd-tab').addEventListener('click', () => openTab(current, 'single'));
@@ -610,7 +656,10 @@ get('choose-folder').addEventListener('click', focusAddress);
 activate(undefined);
 void refreshTree();
 const initialized = api.initialize().then(async ({ folders, home, importFolders, saved, terminalAppearance }) => {
-  appearance = terminalAppearance;
+  setExplorerVisible(saved.explorerVisible);
+  explorerToggle.disabled = false;
+  windowsAppearance = terminalAppearance;
+  appearancePreferences = saved.appearancePreferences;
   for (const folder of saved.folders) await enqueueFolder(folder.path, { silent: true, bulk: true, saved: folder });
   if (current) activate(workspaces.get(folderKey(saved.active || '')) || current);
   for (const directory of folders) await enqueueFolder(directory, { silent: true });

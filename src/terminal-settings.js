@@ -7,6 +7,28 @@ const consolePalette = [
   'brightBlack', 'brightBlue', 'brightGreen', 'brightCyan', 'brightRed', 'brightMagenta', 'brightYellow', 'brightWhite',
 ];
 
+export const terminalSchemes = Object.keys(schemes);
+
+export function readAppearancePreferences(value) {
+  const fontFace = typeof value?.fontFace === 'string' ? value.fontFace.trim().slice(0, 128) : '';
+  const fontSize = value?.fontSize;
+  return {
+    fontFace: fontFace || undefined,
+    fontSize: Number.isInteger(fontSize) && fontSize >= 8 && fontSize <= 48 ? fontSize : undefined,
+    scheme: Object.hasOwn(schemes, value?.scheme) ? value.scheme : undefined,
+    cursorStyle: ['bar', 'underline'].includes(value?.cursorStyle) ? value.cursorStyle : 'block',
+  };
+}
+
+export function resolveTerminalAppearance(windows, preferences) {
+  return {
+    theme: preferences.scheme ? xtermTheme(schemes[preferences.scheme]) : windows.theme,
+    fontFace: preferences.fontFace ?? windows.fontFace,
+    fontSize: preferences.fontSize ?? windows.fontSize,
+    cursorStyle: preferences.cursorStyle,
+  };
+}
+
 function hexColor(value) {
   return typeof value === 'string' && /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(value) ? value : undefined;
 }

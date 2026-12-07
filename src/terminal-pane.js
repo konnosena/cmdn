@@ -39,28 +39,18 @@ export class TerminalPane {
     close.addEventListener('click', onClose);
     header.append(title, this.status, this.restart, close);
 
-    const surface = document.createElement('div');
-    surface.className = 'pane-surface';
+    this.surface = document.createElement('div');
+    this.surface.className = 'pane-surface';
     this.host = document.createElement('div');
     this.host.className = 'terminal-host';
-    surface.append(this.host);
-    this.element.append(header, surface);
+    this.surface.append(this.host);
+    this.element.append(header, this.surface);
     this.element.addEventListener('focusin', onFocus);
     header.addEventListener('click', event => {
       if (!event.target.closest('button')) this.focus();
     });
 
-    const theme = { ...defaultTheme, ...appearance.theme };
-    theme.cursorAccent = theme.background;
-    surface.style.setProperty('--console-background', theme.background);
-    const fallbackFont = 'Cascadia Mono, Consolas, Yu Gothic UI, monospace';
-    const fontFamily = typeof appearance.fontFace === 'string' && appearance.fontFace.trim()
-      ? `${JSON.stringify(appearance.fontFace)}, ${fallbackFont}`
-      : fallbackFont;
     this.terminal = new Terminal({
-      theme,
-      fontFamily,
-      fontSize: appearance.fontSize || 14,
       lineHeight: 1.16,
       cursorBlink: true,
       scrollback: 7000,
@@ -68,6 +58,24 @@ export class TerminalPane {
     });
     this.fitAddon = new FitAddon();
     this.terminal.loadAddon(this.fitAddon);
+    this.applyAppearance(appearance);
+  }
+
+  applyAppearance(appearance) {
+    const theme = { ...defaultTheme, ...appearance.theme };
+    theme.cursorAccent = theme.background;
+    this.surface.style.setProperty('--console-background', theme.background);
+    const fallbackFont = 'Cascadia Mono, Consolas, Yu Gothic UI, monospace';
+    const fontFamily = typeof appearance.fontFace === 'string' && appearance.fontFace.trim()
+      ? `${JSON.stringify(appearance.fontFace)}, ${fallbackFont}`
+      : fallbackFont;
+    this.terminal.options = {
+      theme,
+      fontFamily,
+      fontSize: appearance.fontSize || 14,
+      cursorStyle: appearance.cursorStyle || 'block',
+    };
+    this.fit();
   }
 
   mount() {

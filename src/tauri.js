@@ -1,4 +1,4 @@
-import { readTerminalAppearance } from './terminal-settings.js';
+import { readAppearancePreferences, readTerminalAppearance } from './terminal-settings.js';
 
 const { core: { Channel, invoke }, event: { listen } } = window.__TAURI__;
 const sessions = new Map();
@@ -59,7 +59,12 @@ function readWorkspace(value) {
     const activeTab = tabs.some(tab => tab.number === entry.activeTab) ? entry.activeTab : null;
     folders.push({ path: directory, tabs, activeTab });
   }
-  return { folders, active: folders.some(folder => folder.path === value.active) ? value.active : null };
+  return {
+    folders,
+    active: folders.some(folder => folder.path === value.active) ? value.active : null,
+    explorerVisible: value?.explorerVisible !== false,
+    appearancePreferences: readAppearancePreferences(value?.appearancePreferences),
+  };
 }
 
 function createTerminal(id, directory, cols, rows) {
@@ -114,6 +119,7 @@ window.cmdn = {
   onCloseWorkspace: callback => subscribe('close-workspace', callback),
   onImportFolders: callback => subscribe('import-folders', callback),
   onRefreshFolders: callback => subscribe('refresh-folders', callback),
+  onTerminalAppearance: callback => subscribe('terminal-appearance', callback),
   saveWorkspaces: snapshot => send('save_workspaces', { snapshot, revision: ++revision }),
   createTerminal,
   writeTerminal: (id, data) => terminalInput(id, 'terminal_write', { data }),
