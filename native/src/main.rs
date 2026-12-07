@@ -187,31 +187,73 @@ fn show_window(app: &AppHandle) {
     }
 }
 
+fn confirm_quit(app: &AppHandle, title: &str, text: &str) -> bool {
+    let owner = app
+        .get_webview_window("main")
+        .filter(|window| window.is_visible().unwrap_or(false))
+        .and_then(|window| window.hwnd().ok())
+        .map_or(ptr::null_mut(), |handle| handle.0);
+    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+    let choice = unsafe {
+        MessageBoxW(
+            owner,
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+        )
+    };
+    choice == IDYES
+}
+
 fn quit(app: &AppHandle) {
-    let state = app.state::<Workspace>();
-    if !state.terminals.is_empty() {
-        let text: Vec<u16> = "開いているすべてのcmdを終了します。\0"
-            .encode_utf16()
-            .collect();
-        let title: Vec<u16> = "cmdnを終了しますか？\0".encode_utf16().collect();
-        let owner = app
-            .get_webview_window("main")
-            .filter(|window| window.is_visible().unwrap_or(false))
-            .and_then(|window| window.hwnd().ok())
-            .map_or(ptr::null_mut(), |handle| handle.0);
-        let choice = unsafe {
-            MessageBoxW(
-                owner,
-                text.as_ptr(),
-                title.as_ptr(),
-                MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
-            )
-        };
-        if choice != IDYES {
-            return;
-        }
+    let terminals = app.state::<Workspace>().terminals.clone();
+    if !terminals.begin_shutdown() {
+        return;
     }
-    app.exit(0);
+    if terminals.is_empty() {
+        app.exit(0);
+        return;
+    }
+    if !confirm_quit(
+        app,
+        "cmdnを終了しますか？",
+        "開いている端末に Ctrl+C を送り、実行中の処理を中断します。",
+    ) {
+        terminals.cancel_shutdown();
+        return;
+    }
+
+    let _ = app.emit("shutdown-status", true);
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let remaining = terminals.interrupt_and_wait();
+        let window_app = app.clone();
+        let _ = app.run_on_main_thread(move || finish_quit(window_app, terminals, remaining));
+    });
+}
+
+fn finish_quit(app: AppHandle, terminals: Terminals, remaining: Option<usize>) {
+    let message = match remaining {
+        Some(0) => None,
+        Some(count) => Some(format!(
+            "{count} 個の端末でプログラムが実行中です。このまま終了すると、実行中の処理を停止します。"
+        )),
+        None => Some("端末の終了状態を確認できませんでした。このまま cmdn を終了しますか？".into()),
+    };
+    if let Some(message) = message
+        && !confirm_quit(&app, "cmdnを終了しますか？", &message)
+    {
+        terminals.cancel_shutdown();
+        let _ = app.emit("shutdown-status", false);
+        show_window(&app);
+        return;
+    }
+
+    tauri::async_runtime::spawn_blocking(move || {
+        terminals.close_consoles_and_wait();
+        app.exit(0);
+    });
 }
 
 fn menu_event(app: &AppHandle, event: MenuEvent) {
@@ -261,6 +303,9 @@ fn window_action(window: WebviewWindow, action: &str) -> Result<(), String> {
 }
 
 fn main() {
+    if let Some(sent) = run_interrupt_helper() {
+        std::process::exit(i32::from(!sent));
+    }
     // Electron and Tauri use different instance locks. Hand off Explorer launches
     // until the user's previous terminal workspace has finished.
     if forward_to_legacy_install() {
@@ -269,6 +314,10 @@ fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
             if let Some(state) = app.try_state::<Workspace>() {
+                if state.terminals.is_shutting_down() {
+                    show_window(app);
+                    return;
+                }
                 let mut launch = state.launch.lock().unwrap();
                 let listener = launch.ready.then_some(app);
                 launch_request(&mut launch, listener, &args, cwd);

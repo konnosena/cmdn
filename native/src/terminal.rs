@@ -1,12 +1,14 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     thread,
+    time::{Duration, Instant},
 };
 
 use portable_pty::{ChildKiller, CommandBuilder, PtySize, native_pty_system};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tauri::{
     State,
     ipc::{Channel, InvokeResponseBody},
@@ -14,49 +16,141 @@ use tauri::{
 
 use crate::Workspace;
 
+mod interrupt;
+#[cfg(test)]
+mod tests;
+
+pub use interrupt::run_helper as run_interrupt_helper;
+
+const SHUTDOWN_POLL: Duration = Duration::from_millis(250);
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+const CONSOLE_CLOSE_GRACE: Duration = Duration::from_secs(3);
+// Send the key-down and key-up events in ConPTY's Win32 input mode.
+const CTRL_C: &str = "\x1b[67;46;3;1;8;1_\x1b[67;46;3;0;8;1_";
+
 enum Input {
     Write(String),
     Resize(PtySize),
     Stop,
 }
 
+#[derive(Clone)]
 struct Session {
     id: u32,
     input: mpsc::Sender<Input>,
-    killer: Box<dyn ChildKiller + Send + Sync>,
+    killer: Arc<Mutex<Box<dyn ChildKiller + Send + Sync>>>,
 }
 
 impl Session {
-    fn stop(mut self) {
-        let _ = self.killer.kill();
+    fn stop(self) {
+        let _ = self.killer.lock().unwrap().kill();
         let _ = self.input.send(Input::Stop);
     }
 }
 
+#[derive(Default)]
+struct TerminalState {
+    sessions: HashMap<String, Session>,
+    shutting_down: bool,
+}
+
 #[derive(Clone, Default)]
-pub struct Terminals(Arc<Mutex<HashMap<String, Session>>>);
+pub struct Terminals(Arc<Mutex<TerminalState>>);
 
 impl Terminals {
     pub fn is_empty(&self) -> bool {
-        self.0.lock().unwrap().is_empty()
+        self.0.lock().unwrap().sessions.is_empty()
+    }
+
+    pub fn begin_shutdown(&self) -> bool {
+        let mut state = self.0.lock().unwrap();
+        !std::mem::replace(&mut state.shutting_down, true)
+    }
+
+    pub fn cancel_shutdown(&self) {
+        self.0.lock().unwrap().shutting_down = false;
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.0.lock().unwrap().shutting_down
+    }
+
+    pub fn interrupt_and_wait(&self) -> Option<usize> {
+        let sessions: Vec<_> = self.0.lock().unwrap().sessions.values().cloned().collect();
+        if sessions.is_empty() {
+            return Some(0);
+        }
+        // Keep each child's handle open until its interruption has been sent.
+        // A process ID cannot be reused while the original handle is alive.
+        thread::scope(|scope| {
+            for session in &sessions {
+                scope.spawn(move || {
+                    if !interrupt::send_signal(session.id) {
+                        // Raw-mode applications handle Ctrl+C as a keypress.
+                        let _ = session.input.send(Input::Write(CTRL_C.into()));
+                    }
+                });
+            }
+        });
+        let shells: HashSet<_> = {
+            sessions
+                .iter()
+                .map(|session| Pid::from_u32(session.id))
+                .collect()
+        };
+        let mut system = System::new().ok()?;
+        let deadline = Instant::now() + SHUTDOWN_GRACE;
+        loop {
+            thread::sleep(SHUTDOWN_POLL);
+            system.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                ProcessRefreshKind::nothing(),
+            );
+            if system.process(Pid::from_u32(std::process::id())).is_none() {
+                return None;
+            }
+            let busy: HashSet<_> = system
+                .processes()
+                .values()
+                .filter_map(|process| process.parent())
+                .filter(|parent| shells.contains(parent) && system.process(*parent).is_some())
+                .collect();
+            if busy.is_empty() || Instant::now() >= deadline {
+                return Some(busy.len());
+            }
+        }
     }
 
     pub fn close_all(&self) {
-        let sessions = std::mem::take(&mut *self.0.lock().unwrap());
+        let sessions = std::mem::take(&mut self.0.lock().unwrap().sessions);
         for session in sessions.into_values() {
             session.stop();
         }
     }
 
+    pub fn close_consoles_and_wait(&self) {
+        {
+            let state = self.0.lock().unwrap();
+            for session in state.sessions.values() {
+                let _ = session.input.send(Input::Stop);
+            }
+        }
+        let deadline = Instant::now() + CONSOLE_CLOSE_GRACE;
+        while !self.is_empty() && Instant::now() < deadline {
+            thread::sleep(SHUTDOWN_POLL);
+        }
+    }
+
     fn close(&self, id: &str) {
-        let session = self.0.lock().unwrap().remove(id);
+        let session = self.0.lock().unwrap().sessions.remove(id);
         if let Some(session) = session {
             session.stop();
         }
     }
 
     fn input(&self, id: &str, input: Input) {
-        if let Some(session) = self.0.lock().unwrap().get(id) {
+        if let Some(session) = self.0.lock().unwrap().sessions.get(id) {
             let _ = session.input.send(input);
         }
     }
@@ -69,6 +163,9 @@ impl Terminals {
         size: PtySize,
         output: Channel,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        if self.is_shutting_down() {
+            return Err("cmdn is shutting down".into());
+        }
         let pair = native_pty_system().openpty(size)?;
         let mut reader = pair.master.try_clone_reader()?;
         let mut writer = pair.master.take_writer()?;
@@ -80,15 +177,20 @@ impl Terminals {
         let session = Session {
             id: pid,
             input,
-            killer: child.clone_killer(),
+            killer: Arc::new(Mutex::new(child.clone_killer())),
         };
         {
-            let mut sessions = self.0.lock().unwrap();
-            if sessions.contains_key(&id) {
+            let mut state = self.0.lock().unwrap();
+            if state.shutting_down || state.sessions.contains_key(&id) {
                 session.stop();
-                return Err("Terminal already exists".into());
+                return Err(if state.shutting_down {
+                    "cmdn is shutting down"
+                } else {
+                    "Terminal already exists"
+                }
+                .into());
             }
-            sessions.insert(id.clone(), session);
+            state.sessions.insert(id.clone(), session);
         }
 
         let data = output.clone();
@@ -119,17 +221,24 @@ impl Terminals {
         });
         thread::spawn(move || {
             let code = child.wait().map(|status| status.exit_code()).unwrap_or(1);
+            {
+                let state = self.0.lock().unwrap();
+                if let Some(session) = state.sessions.get(&id).filter(|session| session.id == pid) {
+                    let _ = session.input.send(Input::Stop);
+                }
+            }
+            // The reader must stay open while Windows delivers the console-close
+            // notification and the attached programs write their last output.
+            let _ = drain.join();
             let exited = {
-                let mut sessions = self.0.lock().unwrap();
+                let mut state = self.0.lock().unwrap();
+                let sessions = &mut state.sessions;
                 let current = sessions.get(&id).is_some_and(|session| session.id == pid);
                 if current {
-                    if let Some(session) = sessions.remove(&id) {
-                        let _ = session.input.send(Input::Stop);
-                    }
+                    sessions.remove(&id);
                 }
                 current
             };
-            let _ = drain.join();
             if exited {
                 let mut message = vec![1];
                 message.extend(code.to_le_bytes());

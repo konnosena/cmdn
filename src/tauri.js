@@ -122,6 +122,7 @@ window.cmdn = {
   onImportFolders: callback => subscribe('import-folders', callback),
   onRefreshFolders: callback => subscribe('refresh-folders', callback),
   onTerminalAppearance: callback => subscribe('terminal-appearance', callback),
+  onShutdownStatus: callback => subscribe('shutdown-status', callback),
   saveWorkspaces: snapshot => send('save_workspaces', { snapshot, revision: ++revision }),
   createTerminal,
   writeTerminal: (id, data) => terminalInput(id, 'terminal_write', { data }),

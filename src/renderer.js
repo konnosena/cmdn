@@ -578,6 +578,12 @@ api.onOpenFolder((directory, preset) => void initialized.then(() => enqueueFolde
 api.onImportFolders(() => void initialized.then(importCmdFolders));
 api.onRefreshFolders(refreshTree);
 api.onTerminalAppearance(() => void initialized.then(openTerminalAppearance));
+api.onShutdownStatus(shuttingDown => {
+  terminalArea.closest('.app-columns').inert = shuttingDown;
+  get('address-form').inert = shuttingDown;
+  if (shuttingDown) setNotice('端末の終了を待っています…', 'shutdown');
+  else if (notice.dataset.kind === 'shutdown') setNotice('');
+});
 api.onCloseWorkspace(key => {
   const workspace = workspaces.get(key);
   if (workspace) closeWorkspace(workspace);
