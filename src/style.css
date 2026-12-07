@@ -157,6 +157,10 @@ svg { width: 17px; height: 17px; display: block; flex: none; }
   background-color: var(--console-background);
   color: var(--console-foreground);
 }
+.terminal-host .composition-view > span {
+  display: inline-block;
+  vertical-align: top;
+}
 .terminal-host .xterm-viewport { scrollbar-width: thin; scrollbar-color: var(--scroll-thumb) transparent; }
 .empty-state { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 13px; }
 .empty-icon { display: grid; place-items: center; width: 48px; height: 43px; border: 1px solid var(--control-border); border-radius: 8px; color: var(--highlight); }

@@ -1,6 +1,8 @@
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 
+const compositionSegments = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+
 const defaultTheme = {
   background: '#000000', foreground: '#f0f0f0', cursor: '#f0f0f0',
   selectionBackground: '#333333', black: '#1c1c1c', red: '#f07d86', green: '#81cb9e',
@@ -82,6 +84,9 @@ export class TerminalPane {
   mount() {
     this.terminal.open(this.host);
     this.terminal.textarea?.setAttribute('aria-label', `cmd ${this.number}の入力`);
+    this.terminal.textarea?.addEventListener('compositionupdate', event => {
+      this.alignComposition(event.data);
+    });
     this.terminal.onData(data => {
       if (this.running) window.cmdn.writeTerminal(this.id, data);
     });
@@ -93,6 +98,42 @@ export class TerminalPane {
     this.observer = new ResizeObserver(() => this.fit());
     this.observer.observe(this.host);
     void this.start();
+  }
+
+  alignComposition(text) {
+    const composition = this.host.querySelector('.composition-view.active');
+    const screen = this.host.querySelector('.xterm-screen');
+    // Reuse the width table from the pinned xterm version, which also lays out
+    // the committed text. If it changes, xterm's native composition still works.
+    const unicode = this.terminal._core?.unicodeService;
+    if (!text || !composition || !screen || !unicode?.getStringCellWidth) return;
+
+    const cellWidth = screen.getBoundingClientRect().width / this.terminal.cols;
+    if (!cellWidth) return;
+    const segments = Array.from(compositionSegments.segment(text), ({ segment }) => ({
+      text: segment,
+      width: unicode.getStringCellWidth(segment),
+    }));
+    if (!segments.some(segment => segment.width > 1)) return;
+
+    const content = document.createDocumentFragment();
+    let narrowText = '';
+    for (const segment of segments) {
+      if (segment.width <= 1) {
+        narrowText += segment.text;
+        continue;
+      }
+      if (narrowText) {
+        content.append(narrowText);
+        narrowText = '';
+      }
+      const cell = document.createElement('span');
+      cell.style.width = `${segment.width * cellWidth}px`;
+      cell.textContent = segment.text;
+      content.append(cell);
+    }
+    if (narrowText) content.append(narrowText);
+    composition.replaceChildren(content);
   }
 
   handleKey(event) {
