@@ -50,6 +50,7 @@ export class TerminalPane {
     this.surface.append(this.host);
     this.element.append(this.surface, this.exitActions);
     this.element.addEventListener('focusin', onFocus);
+    this.host.addEventListener('contextmenu', event => this.handleContextMenu(event), { capture: true });
 
     this.terminal = new Terminal({
       lineHeight: 1.16,
@@ -204,14 +205,35 @@ export class TerminalPane {
     if (key === 'c' && (event.shiftKey || this.terminal.hasSelection())) {
       if (this.terminal.hasSelection()) window.cmdn.writeClipboard(this.terminal.getSelection());
     } else if (key === 'v' && event.shiftKey) {
-      void window.cmdn.readClipboard().then(text => {
-        if (this.running) this.terminal.paste(text);
-      });
+      this.pasteClipboard();
     } else {
       return true;
     }
     event.preventDefault();
     return false;
+  }
+
+  handleContextMenu(event) {
+    // xterm's browser menu handler would move the textarea away from the cursor.
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.button !== 2 || (!event.shiftKey && this.terminal.modes.mouseTrackingMode !== 'none')) return;
+
+    const selection = this.terminal.getSelection();
+    if (selection) {
+      window.cmdn.writeClipboard(selection);
+      this.terminal.clearSelection();
+    } else {
+      this.terminal.focus();
+      this.pasteClipboard();
+    }
+  }
+
+  pasteClipboard() {
+    if (!this.running) return;
+    void window.cmdn.readClipboard().then(text => {
+      if (this.running && text) this.terminal.paste(text);
+    }).catch(console.error);
   }
 
   fit() {
