@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="$(var.AppName)" Language="1033" Version="$(var.Version)"
+           Manufacturer="cmdn" UpgradeCode="$(var.UpgradeCode)">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" InstallPrivileges="limited" />
+    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version of cmdn is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+    <Property Id="ARPPRODUCTICON" Value="CmdnIcon" />
+    <Icon Id="CmdnIcon" SourceFile="$(var.IconPath)" />
+
+    <Property Id="WEBVIEW2_MACHINE">
+      <RegistrySearch Id="WebViewMachine" Root="HKLM" Key="Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+                      Name="pv" Type="raw" Win64="no" />
+    </Property>
+    <Property Id="WEBVIEW2_USER">
+      <RegistrySearch Id="WebViewUser" Root="HKCU" Key="Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+                      Name="pv" Type="raw" Win64="no" />
+    </Property>
+    <Condition Message="Install Microsoft Edge WebView2 Runtime, then run this installer again.">
+      Installed OR (WEBVIEW2_MACHINE AND WEBVIEW2_MACHINE &lt;&gt; "0.0.0.0") OR (WEBVIEW2_USER AND WEBVIEW2_USER &lt;&gt; "0.0.0.0")
+    </Condition>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="UserPrograms" Name="Programs">
+          <Directory Id="CmdnRoot" Name="$(var.AppName)">
+            <Directory Id="CmdnPackage" Name="$(var.PackageFolder)" />
+            <Directory Id="CmdnLauncher" Name="msi-bin" />
+          </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder" />
+      <Directory Id="PersonalFolder" />
+    </Directory>
+
+    <DirectoryRef Id="CmdnPackage">
+      <Component Id="PackageFiles" Guid="$(var.PackageComponentCode)" Win64="yes">
+        <File Id="CmdnExe" Source="$(var.Payload)\cmdn.exe" />
+        <File Id="ConPty" Source="$(var.Payload)\conpty.dll" />
+        <File Id="OpenConsole" Source="$(var.Payload)\OpenConsole.exe" />
+        <File Id="ConPtyLicense" Source="$(var.Payload)\ConPTY-LICENSE.txt" />
+        <File Id="BuildId" Source="$(var.Payload)\build-id" />
+        <RegistryValue Root="HKCU" Key="Software\$(var.AppName)\Installer\Packages" Name="$(var.PackageFolder)" Value="[CmdnPackage]" Type="string" KeyPath="yes" />
+        <RegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\$(var.AppName).exe" Value="[#CmdnExe]" Type="string" />
+        <Shortcut Id="CmdnMenu" Directory="ProgramMenuFolder" Name="$(var.AppName)" Target="[#CmdnExe]" WorkingDirectory="PersonalFolder" />
+        <RemoveFolder Id="RemovePackage" On="uninstall" />
+        <RemoveFolder Id="RemoveRoot" Directory="CmdnRoot" On="uninstall" />
+        <RemoveFolder Id="RemoveUserPrograms" Directory="UserPrograms" On="uninstall" />
+      </Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="CmdnLauncher">
+      <Component Id="CommandLauncher" Guid="$(var.LauncherComponentCode)" Win64="yes">
+        <File Id="LauncherCmd" Name="$(var.AppName).cmd" Source="$(var.Launcher)" />
+        <Environment Id="CommandPath" Name="Path" Action="set" Part="first" Value="[CmdnLauncher]" System="no" Permanent="no" />
+        <RegistryValue Root="HKCU" Key="Software\$(var.AppName)\Installer" Name="Launcher" Value="[CmdnLauncher]" Type="string" KeyPath="yes" />
+        <RemoveFolder Id="RemoveLauncher" On="uninstall" />
+      </Component>
+    </DirectoryRef>
+
+    <Feature Id="Main" Title="cmdn" Level="1">
+      <ComponentRef Id="PackageFiles" />
+      <ComponentRef Id="CommandLauncher" />
+    </Feature>
+  </Product>
+</Wix>
