@@ -107,27 +107,30 @@ svg { width: 17px; height: 17px; display: block; flex: none; }
 .workspace-row[data-drop-position=after]::after { bottom: -1px; }
 .workspace-select { display: flex; flex: 1; align-items: center; gap: 8px; min-width: 0; padding: 8px 12px; text-align: left; cursor: grab; }
 .workspace-select:active { cursor: grabbing; }
-.workspace-select > svg { width: 16px; height: 16px; color: var(--secondary); }
+.workspace-folder-icon { flex: none; display: grid; place-items: center; width: 16px; height: 16px; color: var(--secondary); }
+.workspace-folder-icon > * { grid-area: 1 / 1; }
+.workspace-folder-icon > svg { width: 16px; height: 16px; }
+.workspace-folder-icon:has(.activity-icon:not([hidden])) > svg { visibility: hidden; }
 .workspace-details { display: grid; flex: 1; min-width: 0; }
 .workspace-name { font-weight: 500; }
 .workspace-row.is-current .workspace-name { font-weight: 600; }
 .workspace-path { font-size: 11px; color: var(--secondary); }
 .tab-count { min-width: 11px; text-align: center; font-size: 11px; color: var(--secondary); font-variant-numeric: tabular-nums; }
 .activity-indicator { display: flex; flex: none; align-items: center; gap: 4px; }
-.activity-indicator > span {
+.activity-icon {
   width: 12px;
   height: 12px;
   border-radius: 50%;
 }
-.activity-indicator [data-activity=working] {
+.activity-icon[data-activity=working] {
   border: 2px solid var(--highlight);
   border-right-color: var(--control-border);
   animation: terminal-activity 0.8s linear infinite;
 }
-.activity-indicator [data-activity=ready] { border: 1.5px solid var(--secondary); transform: scale(0.65); }
-.activity-indicator [data-activity=blocked] { background: #ffcc75; transform: scale(0.65); }
+.activity-icon[data-activity=ready] { border: 1.5px solid var(--secondary); transform: scale(0.65); }
+.activity-icon[data-activity=blocked] { background: #ffcc75; transform: scale(0.65); }
 @keyframes terminal-activity { to { transform: rotate(1turn); } }
-@media (prefers-reduced-motion: reduce) { .activity-indicator [data-activity=working] { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .activity-icon[data-activity=working] { animation: none; } }
 
 .terminal-section { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .terminal-actions { display: flex; flex: none; gap: 2px; margin: 0 0 3px auto; padding-left: 5px; border-left: 1px solid var(--line); }
@@ -169,6 +172,8 @@ svg { width: 17px; height: 17px; display: block; flex: none; }
   font: inherit;
   font-kerning: none;
 }
+/* Keep the native IME anchor at the cursor as the separate preedit text grows. */
+.terminal-host .xterm-helper-textarea:has(+ .composition-view.active) { max-width: 1px; }
 .terminal-host .composition-view {
   background-color: var(--console-background);
   color: var(--console-foreground);

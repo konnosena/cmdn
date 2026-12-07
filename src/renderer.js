@@ -110,8 +110,10 @@ function activityIndicator() {
   indicator.hidden = true;
   for (const [activity, label] of Object.entries(activityLabels)) {
     const icon = document.createElement('span');
+    icon.className = 'activity-icon';
     icon.dataset.activity = activity;
     icon.title = label;
+    icon.hidden = true;
     indicator.append(icon);
   }
   return indicator;
@@ -121,12 +123,12 @@ function showActivity(button, panes) {
   const active = new Set(panes.map(pane => pane.activity));
   const indicator = button.querySelector('.activity-indicator');
   const labels = [];
-  for (const icon of indicator.children) {
+  for (const icon of button.querySelectorAll('.activity-icon')) {
     const { activity } = icon.dataset;
     icon.hidden = !active.has(activity) || (activity === 'ready' && (active.has('working') || active.has('blocked')));
     if (!icon.hidden) labels.push(icon.title);
   }
-  indicator.hidden = !labels.length;
+  indicator.hidden = !indicator.querySelector(':not([hidden])');
   if (labels.length) button.setAttribute('aria-description', labels.join('、'));
   else button.removeAttribute('aria-description');
 }
@@ -196,7 +198,12 @@ function mountWorkspaceRow(workspace) {
   details.append(name, directory);
   const count = document.createElement('span');
   count.className = 'tab-count';
-  button.append(icon('folder'), details, activityIndicator(), count);
+  const indicator = activityIndicator();
+  const folderIcon = document.createElement('span');
+  folderIcon.className = 'workspace-folder-icon';
+  folderIcon.setAttribute('aria-hidden', 'true');
+  folderIcon.append(icon('folder'), indicator.querySelector('[data-activity=working]'));
+  button.append(folderIcon, details, indicator, count);
   button.addEventListener('click', () => activate(workspace));
   button.addEventListener('pointerdown', event => {
     if (event.button !== 0 || !event.isPrimary) return;
