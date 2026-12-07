@@ -7,6 +7,7 @@
     "build": "node scripts/build.mjs",
     "start": "node scripts/build.mjs --start",
     "package": "npm run build && node scripts/package.mjs",
+    "release": "npm run package && node scripts/release.mjs",
     "register": "node scripts/register.mjs",
     "unregister": "node scripts/register.mjs --remove"
   },

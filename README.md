@@ -2,6 +2,8 @@
 
 Windowsのフォルダーごとにコマンド プロンプトを開けるデスクトップアプリです。
 
+[Windows用インストーラーをダウンロード](https://github.com/konnosena/cmdn/releases/latest)
+
 ## 使い方
 
 - エクスプローラーで作業フォルダーを開き、アドレス欄に `cmdn` と入力して Enter を押します。
