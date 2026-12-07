@@ -101,6 +101,43 @@ function setActivePane(tab, pane) {
   }
 }
 
+const activityLabels = { working: '処理中', blocked: '応答待ち', ready: '入力待ち' };
+
+function activityIndicator() {
+  const indicator = document.createElement('span');
+  indicator.className = 'activity-indicator';
+  indicator.setAttribute('aria-hidden', 'true');
+  indicator.hidden = true;
+  for (const [activity, label] of Object.entries(activityLabels)) {
+    const icon = document.createElement('span');
+    icon.dataset.activity = activity;
+    icon.title = label;
+    indicator.append(icon);
+  }
+  return indicator;
+}
+
+function showActivity(button, panes) {
+  const active = new Set(panes.map(pane => pane.activity));
+  const indicator = button.querySelector('.activity-indicator');
+  const labels = [];
+  for (const icon of indicator.children) {
+    const { activity } = icon.dataset;
+    icon.hidden = !active.has(activity) || (activity === 'ready' && (active.has('working') || active.has('blocked')));
+    if (!icon.hidden) labels.push(icon.title);
+  }
+  indicator.hidden = !labels.length;
+  if (labels.length) button.setAttribute('aria-description', labels.join('、'));
+  else button.removeAttribute('aria-description');
+}
+
+function updateActivity(tab) {
+  const { workspace } = tab;
+  const button = get(`${tab.layoutElement.id}-tab`);
+  if (button) showActivity(button, [...tab.panes]);
+  showActivity(workspace.button, workspace.tabs.flatMap(tab => [...tab.panes]));
+}
+
 function renderTabs(workspace) {
   tabList.replaceChildren();
   for (const tab of workspace?.tabs || []) {
@@ -113,7 +150,8 @@ function renderTabs(workspace) {
     select.setAttribute('role', 'tab');
     select.setAttribute('aria-selected', String(active));
     select.setAttribute('aria-controls', tab.layoutElement.id);
-    select.textContent = `タブ ${tab.number}`;
+    select.append(`タブ ${tab.number}`, activityIndicator());
+    showActivity(select, [...tab.panes]);
     select.addEventListener('click', () => activateTab(tab));
     select.addEventListener('contextmenu', event => {
       event.preventDefault();
@@ -158,7 +196,7 @@ function mountWorkspaceRow(workspace) {
   details.append(name, directory);
   const count = document.createElement('span');
   count.className = 'tab-count';
-  button.append(icon('folder'), details, count);
+  button.append(icon('folder'), details, activityIndicator(), count);
   button.addEventListener('click', () => activate(workspace));
   button.addEventListener('pointerdown', event => {
     if (event.button !== 0 || !event.isPrimary) return;
@@ -431,7 +469,8 @@ function createPane(tab, number = tab.nextPane) {
   tab.nextPane = Math.max(tab.nextPane, number + 1);
   const pane = new TerminalPane(tab.workspace, number,
     () => setActivePane(tab, pane),
-    updateStatus, resolveTerminalAppearance(windowsAppearance, appearancePreferences));
+    updateStatus, () => updateActivity(tab),
+    resolveTerminalAppearance(windowsAppearance, appearancePreferences));
   terminals.set(pane.id, pane);
   tab.panes.add(pane);
   return pane;

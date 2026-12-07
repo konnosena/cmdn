@@ -1,6 +1,7 @@
 import { copyFile, mkdir } from 'node:fs/promises';
 import { spawn, spawnSync } from 'node:child_process';
 import { build } from 'esbuild';
+import { stageConpty } from './conpty.mjs';
 
 const target = { x64: 'x86_64-pc-windows-msvc', arm64: 'aarch64-pc-windows-msvc' }[process.arch];
 if (process.platform !== 'win32' || !target) throw new Error('Build cmdn on 64-bit Windows.');
@@ -23,6 +24,8 @@ const cargo = spawnSync('cargo', ['build', '--release', '--locked', '--target', 
   '--features', 'custom-protocol'], { stdio: 'inherit' });
 if (cargo.error) throw cargo.error;
 if (cargo.status !== 0) process.exit(cargo.status ?? 1);
+const release = `native/target/${target}/release`;
+await stageConpty(release);
 if (process.argv.includes('--start')) {
-  spawn(`native/target/${target}/release/cmdn.exe`, { detached: true, stdio: 'ignore' }).unref();
+  spawn(`${release}/cmdn.exe`, { detached: true, stdio: 'ignore' }).unref();
 }

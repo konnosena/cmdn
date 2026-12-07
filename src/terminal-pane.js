@@ -12,12 +12,16 @@ const defaultTheme = {
 };
 
 export class TerminalPane {
-  constructor(workspace, number, onFocus, onUpdate, appearance = {}) {
+  constructor(workspace, number, onFocus, onUpdate, onActivity, appearance = {}) {
     this.workspace = workspace;
     this.number = number;
     this.id = crypto.randomUUID();
     this.onUpdate = onUpdate;
+    this.onActivity = onActivity;
     this.running = false;
+    this.activity = '';
+    this.hasProgramStatus = false;
+    this.hasClaudeTitle = false;
     this.disposed = false;
     this.element = document.createElement('section');
     this.element.className = 'terminal-pane';
@@ -90,6 +94,13 @@ export class TerminalPane {
     this.terminal.onData(data => {
       if (this.running) window.cmdn.writeTerminal(this.id, data);
     });
+    this.terminal.parser.registerOscHandler(7501, data => this.handleProgramStatus(data));
+    this.terminal.parser.registerOscHandler(9, data => this.handleProgress(data));
+    this.terminal.parser.registerOscHandler(133, data => {
+      if (data === 'A' || data.startsWith('A;')) this.clearActivity();
+      return false;
+    });
+    this.terminal.onTitleChange(title => this.handleTitleActivity(title));
     this.terminal.onResize(({ cols, rows }) => {
       if (this.running) window.cmdn.resizeTerminal(this.id, cols, rows);
       this.onUpdate();
@@ -98,6 +109,57 @@ export class TerminalPane {
     this.observer = new ResizeObserver(() => this.fit());
     this.observer.observe(this.host);
     void this.start();
+  }
+
+  handleProgramStatus(data) {
+    if (this.running && data === '?') {
+      // Claude Code probes with a BEL-terminated query.
+      window.cmdn.writeTerminal(this.id, '\x1b]7501;?:states=idle,working,done,blocked,error\x07');
+      return true;
+    }
+    if (!this.running || data.length > 4096) return true;
+    const fields = data.split(':');
+    if (fields.some(field => field.startsWith('id=') && field.length > 3)) return true;
+    const state = fields.find(field => field.startsWith('state='))?.slice(6);
+    if (['idle', 'working', 'done', 'blocked', 'error', 'clear'].includes(state)) {
+      this.hasProgramStatus = state !== 'clear';
+      this.setActivity({ idle: 'ready', working: 'working', done: 'ready', blocked: 'blocked' }[state] || '');
+    }
+    return true;
+  }
+
+  handleProgress(data) {
+    const match = /^4;([0-4])(?:;\d{0,3})?$/.exec(data);
+    if (!match) return false;
+    if (this.running && !this.hasProgramStatus) {
+      this.setActivity(match[1] === '1' || match[1] === '3' ? 'working' : '');
+    }
+    return true;
+  }
+
+  handleTitleActivity(title) {
+    if (/(^|[\\/])cmd\.exe$/i.test(title)) {
+      this.clearActivity();
+      return;
+    }
+    if (!this.running || this.hasProgramStatus) return;
+
+    // The Claude title still reports progress if its status probe timed out.
+    const match = /^([✳◐◑◓◒])\uFE0F?\s+(.+)$/.exec(title);
+    if (title === 'Claude Code' || match?.[2] === 'Claude Code') this.hasClaudeTitle = true;
+    if (match && this.hasClaudeTitle) this.setActivity(match[1] === '✳' ? 'ready' : 'working');
+  }
+
+  clearActivity() {
+    this.hasProgramStatus = false;
+    this.hasClaudeTitle = false;
+    this.setActivity('');
+  }
+
+  setActivity(activity) {
+    if (this.activity === activity) return;
+    this.activity = activity;
+    this.onActivity();
   }
 
   alignComposition(text) {
@@ -178,6 +240,7 @@ export class TerminalPane {
 
   stop(label) {
     this.running = false;
+    this.clearActivity();
     this.status.textContent = label;
     this.exitActions.hidden = false;
   }
@@ -185,6 +248,7 @@ export class TerminalPane {
   dispose() {
     this.disposed = true;
     this.running = false;
+    this.clearActivity();
     this.observer?.disconnect();
     this.terminal.dispose();
     if (this.observer) window.cmdn.closeTerminal(this.id);

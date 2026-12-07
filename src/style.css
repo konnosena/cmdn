@@ -97,21 +97,37 @@ svg { width: 17px; height: 17px; display: block; flex: none; }
 .tree-folder-icon, .tree-drive-icon { width: 15px; height: 15px; }
 .tree-folder-icon, .tree-drive-icon { color: var(--secondary); }
 
-#workspace-list { flex: 1; padding: 7px 6px; }
-.workspace-row { position: relative; display: flex; align-items: center; min-width: 0; margin-bottom: 3px; border-left: 2px solid transparent; border-radius: 4px; }
+#workspace-list { flex: 1; padding: 4px 0; }
+.workspace-row { position: relative; display: flex; align-items: center; min-width: 0; }
 .workspace-row:hover { background: var(--hover); }
-.workspace-row.is-current { background: var(--selection); border-left-color: var(--highlight); }
+.workspace-row.is-current { background: var(--selection); }
 .workspace-row.is-dragging { opacity: 0.55; }
-.workspace-row[data-drop-position]::after { content: ''; position: absolute; inset-inline: 0; height: 2px; border-radius: 2px; background: var(--highlight); pointer-events: none; }
-.workspace-row[data-drop-position=before]::after { top: -2px; }
-.workspace-row[data-drop-position=after]::after { bottom: -2px; }
-.workspace-select { display: flex; flex: 1; align-items: center; gap: 7px; min-width: 0; padding: 8px 9px 8px 7px; border-radius: 4px; text-align: left; cursor: grab; }
+.workspace-row[data-drop-position]::after { content: ''; position: absolute; z-index: 1; inset-inline: 8px; height: 2px; background: var(--highlight); pointer-events: none; }
+.workspace-row[data-drop-position=before]::after { top: -1px; }
+.workspace-row[data-drop-position=after]::after { bottom: -1px; }
+.workspace-select { display: flex; flex: 1; align-items: center; gap: 8px; min-width: 0; padding: 8px 12px; text-align: left; cursor: grab; }
 .workspace-select:active { cursor: grabbing; }
-.workspace-select > svg { width: 15px; height: 15px; color: var(--secondary); }
-.workspace-details { display: grid; flex: 1; min-width: 0; gap: 2px; }
-.workspace-name { font-weight: 600; }
+.workspace-select > svg { width: 16px; height: 16px; color: var(--secondary); }
+.workspace-details { display: grid; flex: 1; min-width: 0; }
+.workspace-name { font-weight: 500; }
+.workspace-row.is-current .workspace-name { font-weight: 600; }
 .workspace-path { font-size: 11px; color: var(--secondary); }
 .tab-count { min-width: 11px; text-align: center; font-size: 11px; color: var(--secondary); font-variant-numeric: tabular-nums; }
+.activity-indicator { display: flex; flex: none; align-items: center; gap: 4px; }
+.activity-indicator > span {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+}
+.activity-indicator [data-activity=working] {
+  border: 2px solid var(--highlight);
+  border-right-color: var(--control-border);
+  animation: terminal-activity 0.8s linear infinite;
+}
+.activity-indicator [data-activity=ready] { border: 1.5px solid var(--secondary); transform: scale(0.65); }
+.activity-indicator [data-activity=blocked] { background: #ffcc75; transform: scale(0.65); }
+@keyframes terminal-activity { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: reduce) { .activity-indicator [data-activity=working] { animation: none; } }
 
 .terminal-section { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .terminal-actions { display: flex; flex: none; gap: 2px; margin: 0 0 3px auto; padding-left: 5px; border-left: 1px solid var(--line); }
@@ -120,7 +136,7 @@ svg { width: 17px; height: 17px; display: block; flex: none; }
 .toolbar-button svg { width: 15px; height: 15px; color: var(--secondary); }
 .cmd-tab-bar { display: flex; align-items: flex-end; gap: 5px; min-width: 0; padding: 4px 8px 0; background: var(--background); box-shadow: inset 0 -1px var(--line); }
 .cmd-tabs { display: flex; gap: 3px; min-width: 0; overflow-x: auto; scrollbar-width: thin; scrollbar-color: var(--scroll-thumb) transparent; }
-.cmd-tab { flex: none; height: 31px; min-width: 74px; padding: 0 12px; border: 1px solid transparent; border-radius: 7px 7px 0 0; color: var(--secondary); }
+.cmd-tab { display: flex; flex: none; align-items: center; justify-content: center; gap: 6px; height: 31px; min-width: 74px; padding: 0 12px; border: 1px solid transparent; border-radius: 7px 7px 0 0; color: var(--secondary); }
 .cmd-tab:hover { background: var(--hover); }
 .cmd-tab.is-current { background: var(--background); border-color: var(--control-border); border-bottom-color: var(--background); color: var(--text); font-weight: 600; }
 #add-cmd-tab { margin-bottom: 3px; }

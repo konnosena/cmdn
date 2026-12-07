@@ -28,6 +28,6 @@ npm.cmd run package
 npm.cmd run register
 ```
 
-`package` が生成する配布フォルダーには、単体で起動できる `cmdn.exe` が入ります。登録せずにビルドして起動するには `npm.cmd start` を使います。
+`package` が生成する配布フォルダーの `cmdn.exe` から起動します。登録せずにビルドして起動するには `npm.cmd start` を使います。
 
 `register` は実行ファイルをユーザーのプログラムフォルダーにコピーし、現在のWindowsユーザーに `cmdn` を登録します。登録は `npm.cmd run unregister` で解除できます。旧版が起動中は、エクスプローラーからの `cmdn` はそのウィンドウを使います。旧版を終了した後の起動で新しい版に切り替わり、保存済みのフォルダー、タブ、分割が復元されます。
