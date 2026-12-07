@@ -6,11 +6,10 @@ const shapes = {
   drive: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 14h18m-4 2.5h1"/>',
   chevron: '<path d="m9 6 6 6-6 6"/>',
   arrow: '<path d="M4 12h15m-6-6 6 6-6 6"/>',
-  refresh: '<path d="M20 5v5h-5m5 0a8 8 0 1 0-.8 7"/>',
   right: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/>',
   bottom: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 12h18"/>',
+  removePane: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M8 12h8"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
-  close: '<path d="m6 6 12 12M18 6 6 18"/>',
 };
 
 export function icon(name) {
@@ -24,14 +23,4 @@ export function icon(name) {
   svg.setAttribute('aria-hidden', 'true');
   svg.innerHTML = shapes[name];
   return svg;
-}
-
-export function iconButton(name, label) {
-  const button = document.createElement('button');
-  button.className = 'icon-button';
-  button.type = 'button';
-  button.title = label;
-  button.setAttribute('aria-label', label);
-  button.append(icon(name));
-  return button;
 }

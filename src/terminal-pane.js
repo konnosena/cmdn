@@ -1,6 +1,5 @@
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
-import { icon, iconButton } from './icons.js';
 
 const defaultTheme = {
   background: '#101721', foreground: '#dde7f2', cursor: '#80bdff', cursorAccent: '#101721',
@@ -11,7 +10,7 @@ const defaultTheme = {
 };
 
 export class TerminalPane {
-  constructor(workspace, number, onFocus, onClose, onUpdate, appearance = {}) {
+  constructor(workspace, number, onFocus, onUpdate, appearance = {}) {
     this.workspace = workspace;
     this.number = number;
     this.id = crypto.randomUUID();
@@ -22,33 +21,29 @@ export class TerminalPane {
     this.element.className = 'terminal-pane';
     this.element.setAttribute('aria-label', `cmd ${number}`);
 
-    const header = document.createElement('header');
-    header.className = 'pane-header';
-    const title = document.createElement('span');
-    title.className = 'pane-title';
-    title.append(icon('terminal'), `cmd ${number}`);
+    this.exitActions = document.createElement('div');
+    this.exitActions.className = 'pane-exit';
+    this.exitActions.hidden = true;
     this.status = document.createElement('span');
     this.status.className = 'pane-status';
-    this.restart = iconButton('refresh', 'cmdを再起動');
-    this.restart.hidden = true;
-    this.restart.addEventListener('click', () => {
+    this.status.setAttribute('role', 'status');
+    const restart = document.createElement('button');
+    restart.className = 'toolbar-button';
+    restart.type = 'button';
+    restart.textContent = 'cmdを再起動';
+    restart.addEventListener('click', () => {
       void this.start();
       this.focus();
     });
-    const close = iconButton('close', `cmd ${number}を閉じる`);
-    close.addEventListener('click', onClose);
-    header.append(title, this.status, this.restart, close);
+    this.exitActions.append(this.status, restart);
 
     this.surface = document.createElement('div');
     this.surface.className = 'pane-surface';
     this.host = document.createElement('div');
     this.host.className = 'terminal-host';
     this.surface.append(this.host);
-    this.element.append(header, this.surface);
+    this.element.append(this.surface, this.exitActions);
     this.element.addEventListener('focusin', onFocus);
-    header.addEventListener('click', event => {
-      if (!event.target.closest('button')) this.focus();
-    });
 
     this.terminal = new Terminal({
       lineHeight: 1.16,
@@ -121,10 +116,10 @@ export class TerminalPane {
 
   async start() {
     this.terminal.reset();
+    this.exitActions.hidden = true;
     this.fit();
     this.running = true;
     this.status.textContent = '';
-    this.restart.hidden = true;
     try {
       await window.cmdn.createTerminal(this.id, this.workspace.path, this.terminal.cols, this.terminal.rows);
     } catch (error) {
@@ -137,7 +132,7 @@ export class TerminalPane {
   stop(label) {
     this.running = false;
     this.status.textContent = label;
-    this.restart.hidden = false;
+    this.exitActions.hidden = false;
   }
 
   dispose() {

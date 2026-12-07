@@ -116,21 +116,20 @@ svg { width: 17px; height: 17px; display: block; flex: none; }
 .workspace-path { font-size: 11px; color: var(--secondary); }
 .tab-count { min-width: 11px; text-align: center; font-size: 11px; color: #bacadc; font-variant-numeric: tabular-nums; }
 
-.terminal-section { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-.terminal-actions { display: flex; flex: none; gap: 2px; margin-left: auto; padding-left: 5px; border-left: 1px solid var(--line); }
+.terminal-section { --terminal-area: #131c27; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.terminal-actions { display: flex; flex: none; gap: 2px; margin: 0 0 3px auto; padding-left: 5px; border-left: 1px solid var(--line); }
 .toolbar-button { display: inline-flex; align-items: center; gap: 6px; padding: 5px 8px; border: 1px solid #37485e; border-radius: 5px; background: #1d2a3a; color: #d4e4f6; white-space: nowrap; font-size: 12px; }
 .toolbar-button:not(:disabled):hover { border-color: #6d95c5; background: #263c55; }
 .toolbar-button svg { width: 15px; height: 15px; color: #a9c9ef; }
-.cmd-tab-bar { display: flex; align-items: center; gap: 5px; min-width: 0; padding: 3px 7px; border-bottom: 1px solid var(--line); background: var(--bar); }
-.cmd-tabs { display: flex; gap: 4px; min-width: 0; overflow-x: auto; scrollbar-width: thin; scrollbar-color: #485a71 transparent; }
-.cmd-tab { display: flex; flex: none; align-items: center; padding-right: 3px; border: 1px solid transparent; border-radius: 5px; color: var(--secondary); }
+.cmd-tab-bar { display: flex; align-items: flex-end; gap: 5px; min-width: 0; padding: 4px 8px 0; background: var(--bar); box-shadow: inset 0 -1px var(--line); }
+.cmd-tabs { display: flex; gap: 3px; min-width: 0; overflow-x: auto; scrollbar-width: thin; scrollbar-color: #485a71 transparent; }
+.cmd-tab { flex: none; height: 31px; min-width: 74px; padding: 0 12px; border: 1px solid transparent; border-radius: 7px 7px 0 0; color: var(--secondary); }
 .cmd-tab:hover { background: #ffffff08; }
-.cmd-tab.is-current { background: var(--selection); border-color: #415b79; color: var(--text); }
-.cmd-tab-select { height: 25px; padding: 0 7px; border-radius: 4px; }
-.cmd-tab .icon-button { width: 21px; height: 21px; }
-.cmd-tab .icon-button svg { width: 12px; height: 12px; }
-.terminal-area { position: relative; flex: 1; min-height: 0; background: #131c27; }
+.cmd-tab.is-current { background: var(--terminal-area); border-color: var(--line); border-bottom-color: var(--terminal-area); color: var(--text); }
+#add-cmd-tab { margin-bottom: 3px; }
+.terminal-area { position: relative; flex: 1; min-height: 0; background: var(--terminal-area); }
 .workspace-layout { position: absolute; inset: 9px; }
+.workspace-layout:has(> .terminal-pane) { inset: 0; }
 .workspace-layout > * { width: 100%; height: 100%; }
 .split { display: flex; min-width: 0; min-height: 0; }
 .split-right { flex-direction: row; }
@@ -146,12 +145,9 @@ svg { width: 17px; height: 17px; display: block; flex: none; }
 
 .terminal-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; border: 1px solid #344255; border-radius: 6px; background: var(--terminal); }
 .terminal-pane.is-active { border-color: #597fac; }
-.pane-header { display: flex; flex: 0 0 32px; align-items: center; gap: 5px; padding: 0 5px 0 10px; background: #172231; border-bottom: 1px solid #2b3c50; user-select: none; }
-.terminal-pane.is-active > .pane-header { background: #20324a; }
-.pane-title { display: flex; flex: none; align-items: center; gap: 7px; font: 12px 'Cascadia Mono', Consolas, monospace; }
-.pane-title svg { width: 15px; height: 15px; color: var(--blue); }
-.pane-status { margin-left: auto; overflow: hidden; color: var(--secondary); white-space: nowrap; font-size: 11px; }
-.pane-header .icon-button { width: 22px; height: 22px; }
+.workspace-layout > .terminal-pane { border: 0; border-radius: 0; }
+.pane-exit { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 8px; border-top: 1px solid var(--line); }
+.pane-status { color: var(--secondary); font-size: 11px; }
 .pane-surface { position: relative; flex: 1; min-height: 0; background: var(--console-background, var(--terminal)); }
 .terminal-host { position: absolute; inset: 8px 5px 5px 10px; overflow: hidden; }
 .terminal-host .xterm { height: 100%; }

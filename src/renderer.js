@@ -2,7 +2,7 @@ import '@xterm/xterm/css/xterm.css';
 import './style.css';
 import './tauri.js';
 import { FolderTree, folderKey, folderName } from './folder-tree.js';
-import { icon, iconButton } from './icons.js';
+import { icon } from './icons.js';
 import { TerminalPane } from './terminal-pane.js';
 import { readAppearancePreferences, resolveTerminalAppearance, terminalSchemes } from './terminal-settings.js';
 
@@ -17,6 +17,7 @@ const appearanceForm = get('terminal-appearance-form');
 const terminalArea = get('terminal-area');
 const tabList = get('cmd-tabs');
 const workspaceList = get('workspace-list');
+const closePaneButton = get('close-pane');
 const workspaces = new Map();
 const terminals = new Map();
 let current;
@@ -35,7 +36,7 @@ const tree = new FolderTree(get('folder-tree'), showError);
 for (const [id, glyph] of Object.entries({
   'address-icon': 'folder', 'address-go': 'arrow',
   'toggle-explorer': 'sidebar', 'app-menu': 'menu', 'empty-icon': 'terminal',
-  'split-right': 'right', 'split-bottom': 'bottom', 'add-cmd-tab': 'plus',
+  'split-right': 'right', 'split-bottom': 'bottom', 'close-pane': 'removePane', 'add-cmd-tab': 'plus',
 })) {
   get(id).prepend(icon(glyph));
 }
@@ -86,6 +87,7 @@ function updateStatus() {
   const size = pane?.terminal;
   const amount = tab?.panes.size;
   get('terminal-status').textContent = size ? `${amount} 個の cmd　·　${size.cols} × ${size.rows}` : '';
+  closePaneButton.hidden = !(amount > 1);
 }
 
 function setActivePane(tab, pane) {
@@ -103,10 +105,8 @@ function renderTabs(workspace) {
   tabList.replaceChildren();
   for (const tab of workspace?.tabs || []) {
     const active = workspace.activeTab === tab;
-    const item = document.createElement('div');
-    item.className = active ? 'cmd-tab is-current' : 'cmd-tab';
     const select = document.createElement('button');
-    select.className = 'cmd-tab-select';
+    select.className = active ? 'cmd-tab is-current' : 'cmd-tab';
     select.id = `${tab.layoutElement.id}-tab`;
     select.type = 'button';
     select.tabIndex = active ? 0 : -1;
@@ -115,10 +115,11 @@ function renderTabs(workspace) {
     select.setAttribute('aria-controls', tab.layoutElement.id);
     select.textContent = `タブ ${tab.number}`;
     select.addEventListener('click', () => activateTab(tab));
-    const close = iconButton('close', `タブ ${tab.number}を閉じる`);
-    close.addEventListener('click', () => closeTab(tab));
-    item.append(select, close);
-    tabList.append(item);
+    select.addEventListener('contextmenu', event => {
+      event.preventDefault();
+      api.showTabMenu(tab.layoutElement.id);
+    });
+    tabList.append(select);
   }
   tabList.querySelector('[aria-selected=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
@@ -430,7 +431,6 @@ function createPane(tab, number = tab.nextPane) {
   tab.nextPane = Math.max(tab.nextPane, number + 1);
   const pane = new TerminalPane(tab.workspace, number,
     () => setActivePane(tab, pane),
-    () => closePane(tab, pane),
     updateStatus, resolveTerminalAppearance(windowsAppearance, appearancePreferences));
   terminals.set(pane.id, pane);
   tab.panes.add(pane);
@@ -509,16 +509,13 @@ function disposePane(tab, pane) {
   pane.dispose();
 }
 
-function closePane(tab, pane) {
-  if (tab.panes.size === 1) {
-    closeTab(tab);
-    return;
-  }
+function closeActivePane(tab) {
+  if (!tab || tab.panes.size < 2) return;
+  const pane = tab.activePane;
   disposePane(tab, pane);
   tab.root = updateLayout(tab.root, pane, null);
-  if (tab.activePane === pane) setActivePane(tab, [...tab.panes].at(-1));
-  else saveWorkspaceLayout();
   redrawLayout(tab);
+  setActivePane(tab, [...tab.panes].at(-1));
   tab.activePane.focus();
 }
 
@@ -545,7 +542,12 @@ function closeTab(tab) {
   const next = workspace.activeTab === tab
     ? workspace.tabs[index] || workspace.tabs[index - 1]
     : workspace.activeTab;
-  activateTab(next);
+  if (workspace === current) {
+    activateTab(next);
+  } else {
+    workspace.activeTab = next;
+    saveWorkspaceLayout();
+  }
 }
 
 function closeWorkspace(workspace) {
@@ -580,6 +582,15 @@ api.onCloseWorkspace(key => {
   const workspace = workspaces.get(key);
   if (workspace) closeWorkspace(workspace);
 });
+api.onCloseTab(id => {
+  for (const workspace of workspaces.values()) {
+    const tab = workspace.tabs.find(tab => tab.layoutElement.id === id);
+    if (tab) {
+      closeTab(tab);
+      break;
+    }
+  }
+});
 api.onTerminalData((id, data) => terminals.get(id)?.terminal.write(data));
 api.onTerminalExit((id, code) => terminals.get(id)?.stop(`終了 (${code})`));
 
@@ -610,6 +621,7 @@ appearanceForm.addEventListener('submit', event => {
 });
 get('split-right').addEventListener('click', () => addPane(current.activeTab, 'right'));
 get('split-bottom').addEventListener('click', () => addPane(current.activeTab, 'bottom'));
+closePaneButton.addEventListener('click', () => closeActivePane(current?.activeTab));
 get('add-cmd-tab').addEventListener('click', () => openTab(current, 'single'));
 workspaceList.addEventListener('pointermove', event => {
   if (workspaceDrag?.pointerId !== event.pointerId) return;

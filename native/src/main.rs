@@ -164,8 +164,8 @@ fn show_menu(window: WebviewWindow, kind: &str, target: Option<String>) -> Resul
             .fold(MenuBuilder::new(&window), |builder, (id, label)| {
                 builder.text(format!("folder-{id}:{path}"), *label)
             }),
-        ("workspace", Some(key)) => {
-            MenuBuilder::new(&window).text(format!("close-workspace:{key}"), "閉じる")
+        (kind @ ("workspace" | "tab"), Some(key)) => {
+            MenuBuilder::new(&window).text(format!("close-{kind}:{key}"), "閉じる")
         }
         ("app", _) => MenuBuilder::new(&window)
             .text("terminal-appearance", "cmdの表示設定")
@@ -217,8 +217,8 @@ fn quit(app: &AppHandle) {
 fn menu_event(app: &AppHandle, event: MenuEvent) {
     let id = event.id().as_ref();
     if let Some((kind, value)) = id.split_once(':') {
-        if kind == "close-workspace" {
-            let _ = app.emit("close-workspace", value);
+        if matches!(kind, "close-workspace" | "close-tab") {
+            let _ = app.emit(kind, value);
         } else if let Some((preset, _)) = PRESETS
             .iter()
             .find(|(preset, _)| kind.strip_prefix("folder-") == Some(*preset))
