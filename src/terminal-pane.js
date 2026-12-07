@@ -60,16 +60,22 @@ export class TerminalPane {
     const theme = { ...defaultTheme, ...appearance.theme };
     theme.cursorAccent = theme.background;
     this.surface.style.setProperty('--console-background', theme.background);
+    this.surface.style.setProperty('--console-foreground', theme.foreground);
     const fallbackFont = 'Cascadia Mono, Consolas, Yu Gothic UI, monospace';
     const fontFamily = typeof appearance.fontFace === 'string' && appearance.fontFace.trim()
       ? `${JSON.stringify(appearance.fontFace)}, ${fallbackFont}`
       : fallbackFont;
+    const fontSize = appearance.fontSize || 14;
     this.terminal.options = {
       theme,
       fontFamily,
-      fontSize: appearance.fontSize || 14,
+      fontSize,
       cursorStyle: appearance.cursorStyle || 'block',
     };
+    // xterm renders the committed rows and the IME input in separate elements.
+    this.host.style.fontFamily = fontFamily;
+    this.host.style.fontSize = `${fontSize}px`;
+    this.host.style.fontWeight = this.terminal.options.fontWeight;
     this.fit();
   }
 

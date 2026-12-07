@@ -148,6 +148,15 @@ svg { width: 17px; height: 17px; display: block; flex: none; }
 .pane-surface { position: relative; flex: 1; min-height: 0; background: var(--console-background, var(--background)); }
 .terminal-host { position: absolute; inset: 8px 5px 5px 10px; overflow: hidden; }
 .terminal-host .xterm { height: 100%; }
+.terminal-host .xterm-helper-textarea,
+.terminal-host .composition-view {
+  font: inherit;
+  font-kerning: none;
+}
+.terminal-host .composition-view {
+  background-color: var(--console-background);
+  color: var(--console-foreground);
+}
 .terminal-host .xterm-viewport { scrollbar-width: thin; scrollbar-color: var(--scroll-thumb) transparent; }
 .empty-state { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 13px; }
 .empty-icon { display: grid; place-items: center; width: 48px; height: 43px; border: 1px solid var(--control-border); border-radius: 8px; color: var(--highlight); }
