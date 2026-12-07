@@ -9,7 +9,7 @@ use std::{env, fs, io::Write, path::PathBuf, ptr, sync::Mutex};
 use serde::Serialize;
 use serde_json::Value;
 use tauri::{
-    AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    AppHandle, Emitter, Manager, State, Theme, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
     WindowEvent,
     menu::{MenuBuilder, MenuEvent},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -329,7 +329,8 @@ fn main() {
                 .title("cmdn")
                 .inner_size(1360., 830.)
                 .min_inner_size(920., 540.)
-                .background_color(Color(17, 24, 33, 255))
+                .theme(Some(Theme::Dark))
+                .background_color(Color(0, 0, 0, 255))
                 .decorations(false)
                 .shadow(true)
                 .visible(false)

@@ -2,8 +2,8 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 
 const defaultTheme = {
-  background: '#101721', foreground: '#dde7f2', cursor: '#80bdff', cursorAccent: '#101721',
-  selectionBackground: '#315479', black: '#1c2837', red: '#f07d86', green: '#81cb9e',
+  background: '#000000', foreground: '#f0f0f0', cursor: '#f0f0f0',
+  selectionBackground: '#333333', black: '#1c1c1c', red: '#f07d86', green: '#81cb9e',
   yellow: '#e8bc7f', blue: '#82b6fa', magenta: '#c3a6ed', cyan: '#78cad9', white: '#dce5ee',
   brightBlack: '#899bae', brightRed: '#ff9da5', brightGreen: '#a0ddb4', brightYellow: '#ffd194',
   brightBlue: '#a3ccff', brightMagenta: '#dfbfff', brightCyan: '#9ee5ee', brightWhite: '#f4f8fd',
