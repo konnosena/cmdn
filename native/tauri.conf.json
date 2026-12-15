@@ -1,6 +1,6 @@
 {
   "productName": "cmdn",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "identifier": "cmdn.workspace",
   "build": {
     "frontendDist": "../dist/web"
