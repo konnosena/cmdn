@@ -1,6 +1,6 @@
 {
   "name": "cmdn",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "private": true,
   "description": "A folder-based command prompt workspace for Windows",
   "scripts": {

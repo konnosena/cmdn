@@ -3,6 +3,7 @@
 mod appearance;
 mod folders;
 mod terminal;
+mod update;
 
 use std::{env, fs, io::Write, path::PathBuf, ptr, sync::Mutex};
 
@@ -19,7 +20,8 @@ use tauri::{
 use windows_sys::Win32::UI::{
     Shell::ShellExecuteW,
     WindowsAndMessaging::{
-        IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MessageBoxW, SW_SHOWNORMAL,
+        IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MESSAGEBOX_STYLE, MessageBoxW,
+        SW_SHOWNORMAL,
     },
 };
 
@@ -63,7 +65,7 @@ fn launch_request(launch: &mut Launch, app: Option<&AppHandle>, args: &[String],
         } else {
             launch.import = true;
         }
-    } else {
+    } else if !args.iter().any(|arg| arg == "--resume") {
         let directory = args
             .iter()
             .find_map(|arg| arg.strip_prefix("--folder="))
@@ -155,13 +157,17 @@ fn set_clipboard_text(text: String) -> Result<(), arboard::Error> {
 }
 
 fn open_in_explorer(path: &str) {
-    let path: Vec<u16> = path.replace('/', "\\").encode_utf16().chain([0]).collect();
+    shell_open(&path.replace('/', "\\"));
+}
+
+fn shell_open(target: &str) {
+    let target: Vec<u16> = target.encode_utf16().chain([0]).collect();
     let verb: Vec<u16> = "open".encode_utf16().chain([0]).collect();
     unsafe {
         ShellExecuteW(
             ptr::null_mut(),
             verb.as_ptr(),
-            path.as_ptr(),
+            target.as_ptr(),
             ptr::null(),
             ptr::null(),
             SW_SHOWNORMAL,
@@ -212,6 +218,7 @@ fn show_menu(
         ("tab", Some(key)) => MenuBuilder::new(&window).text(format!("close-tab:{key}"), "閉じる"),
         ("app", _) => MenuBuilder::new(&window)
             .text("terminal-appearance", "cmdの表示設定")
+            .text("check-update", "更新を確認")
             .separator()
             .text("import-folders", "外部cmdのフォルダーを追加")
             .text("refresh-folders", "フォルダーツリーを更新"),
@@ -230,7 +237,7 @@ fn show_window(app: &AppHandle) {
     }
 }
 
-fn confirm_quit(app: &AppHandle, title: &str, text: &str) -> bool {
+fn message_box(app: &AppHandle, title: &str, text: &str, style: MESSAGEBOX_STYLE) -> i32 {
     let owner = app
         .get_webview_window("main")
         .filter(|window| window.is_visible().unwrap_or(false))
@@ -238,15 +245,11 @@ fn confirm_quit(app: &AppHandle, title: &str, text: &str) -> bool {
         .map_or(ptr::null_mut(), |handle| handle.0);
     let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
     let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
-    let choice = unsafe {
-        MessageBoxW(
-            owner,
-            text.as_ptr(),
-            title.as_ptr(),
-            MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
-        )
-    };
-    choice == IDYES
+    unsafe { MessageBoxW(owner, text.as_ptr(), title.as_ptr(), style) }
+}
+
+fn confirm_quit(app: &AppHandle, title: &str, text: &str) -> bool {
+    message_box(app, title, text, MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES
 }
 
 fn quit(app: &AppHandle) {
@@ -264,6 +267,7 @@ fn quit(app: &AppHandle) {
         "開いている端末に Ctrl+C を送り、実行中の処理を中断します。",
     ) {
         terminals.cancel_shutdown();
+        update::cancel();
         return;
     }
 
@@ -288,6 +292,7 @@ fn finish_quit(app: AppHandle, terminals: Terminals, remaining: Option<usize>) {
         && !confirm_quit(&app, "cmdnを終了しますか？", &message)
     {
         terminals.cancel_shutdown();
+        update::cancel();
         let _ = app.emit("shutdown-status", false);
         show_window(&app);
         return;
@@ -324,6 +329,7 @@ fn menu_event(app: &AppHandle, event: MenuEvent) {
         match id {
             "tray-show" => show_window(app),
             "tray-quit" => quit(app),
+            "check-update" => update::check_now(app),
             "terminal-appearance" | "import-folders" | "refresh-folders" => {
                 let _ = app.emit(id, ());
             }
@@ -437,6 +443,7 @@ fn main() {
                 })
                 .on_new_window(|_, _| NewWindowResponse::Deny)
                 .build()?;
+            update::check_on_startup(app.handle());
             Ok(())
         })
         .on_menu_event(menu_event)

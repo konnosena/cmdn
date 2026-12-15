@@ -11,16 +11,26 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tauri::{AppHandle, Manager};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
-pub fn forward_to_legacy_install() -> bool {
-    let (Some(local), Ok(executable)) = (env::var_os("LOCALAPPDATA"), env::current_exe()) else {
+pub fn install_root() -> Option<PathBuf> {
+    env::var_os("LOCALAPPDATA").map(|local| PathBuf::from(local).join("Programs").join("cmdn"))
+}
+
+pub fn is_installed(executable: &Path) -> bool {
+    let Some(install) = install_root() else {
         return false;
     };
-    let install = PathBuf::from(local).join("Programs").join("cmdn");
-    let is_installed = |path: &Path| {
-        path.parent().and_then(Path::parent).is_some_and(|root| {
+    executable
+        .parent()
+        .and_then(Path::parent)
+        .is_some_and(|root| {
             root.to_string_lossy()
                 .eq_ignore_ascii_case(&install.to_string_lossy())
         })
+}
+
+pub fn forward_to_legacy_install() -> bool {
+    let Ok(executable) = env::current_exe() else {
+        return false;
     };
     if !is_installed(&executable) {
         return false;
