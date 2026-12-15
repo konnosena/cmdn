@@ -3,7 +3,7 @@ import './style.css';
 import './tauri.js';
 import { FolderTree, folderKey, folderName } from './folder-tree.js';
 import { icon } from './icons.js';
-import { TerminalPane } from './terminal-pane.js';
+import { TerminalPane, shellLabels } from './terminal-pane.js';
 import { readAppearancePreferences, resolveTerminalAppearance, terminalSchemes } from './terminal-settings.js';
 
 const api = window.cmdn;
@@ -142,6 +142,11 @@ function updateActivity(tab) {
   showActivity(workspace.button, workspace.tabs.flatMap(tab => [...tab.panes]));
 }
 
+function tabShells(tab) {
+  const used = new Set([...tab.panes].map(pane => pane.shell));
+  return Object.keys(shellLabels).filter(shell => used.has(shell));
+}
+
 function renderTabs(workspace) {
   tabList.replaceChildren();
   for (const tab of workspace?.tabs || []) {
@@ -157,8 +162,18 @@ function renderTabs(workspace) {
     const label = document.createElement('span');
     label.className = 'cmd-tab-label';
     label.textContent = tab.name || `タブ ${tab.number}`;
-    if (tab.name) select.title = tab.name;
-    select.append(label, activityIndicator());
+    const shells = tabShells(tab);
+    const shellNames = shells.map(shell => shellLabels[shell]).join('・');
+    select.title = tab.name ? `${tab.name} (${shellNames})` : shellNames;
+    const shellIcons = document.createElement('span');
+    shellIcons.className = 'cmd-tab-shells';
+    for (const shell of shells) {
+      const mark = icon(shell);
+      mark.classList.add('cmd-tab-shell');
+      mark.dataset.shell = shell;
+      shellIcons.append(mark);
+    }
+    select.append(shellIcons, label, activityIndicator());
     showActivity(select, [...tab.panes]);
     // Keep the current tab's button so that a double click reaches it.
     select.addEventListener('click', () => active ? tab.activePane?.focus() : activateTab(tab));
@@ -192,8 +207,8 @@ function renameTab(tab) {
     if (commit) {
       tab.name = Array.from(input.value.trim()).slice(0, api.tabNameLength).join('');
       button.querySelector('.cmd-tab-label').textContent = tab.name || `タブ ${tab.number}`;
-      if (tab.name) button.title = tab.name;
-      else button.removeAttribute('title');
+      const shellNames = tabShells(tab).map(shell => shellLabels[shell]).join('・');
+      button.title = tab.name ? `${tab.name} (${shellNames})` : shellNames;
       saveWorkspaceLayout();
     }
     button.hidden = false;
@@ -596,6 +611,7 @@ function addPane(tab, direction) {
   tab.root = updateLayout(tab.root, active, splitLayout(direction, active, pane));
   redrawLayout(tab);
   setActivePane(tab, pane);
+  renderTabs(tab.workspace);
   pane.mount();
   pane.focus();
 }
@@ -613,6 +629,7 @@ function closeActivePane(tab) {
   tab.root = updateLayout(tab.root, pane, null);
   redrawLayout(tab);
   setActivePane(tab, [...tab.panes].at(-1));
+  renderTabs(tab.workspace);
   tab.activePane.focus();
 }
 
