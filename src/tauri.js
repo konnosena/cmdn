@@ -136,6 +136,13 @@ window.cmdn = {
   onTerminalExit: callback => { onTerminalExit = callback; },
   readClipboard: () => call('read_clipboard'),
   writeClipboard: text => send('write_clipboard', { text }),
+  openUrl: url => send('open_url', { url }),
+  onFileDrag: ({ over, drop, leave }) => {
+    subscribe('tauri://drag-enter', over);
+    subscribe('tauri://drag-over', over);
+    subscribe('tauri://drag-drop', drop);
+    subscribe('tauri://drag-leave', leave);
+  },
 };
 
 document.addEventListener('contextmenu', event => event.preventDefault());

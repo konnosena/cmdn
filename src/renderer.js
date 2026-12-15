@@ -717,6 +717,49 @@ tabList.addEventListener('keydown', event => {
   get(`${next.layoutElement.id}-tab`).focus();
 });
 get('choose-folder').addEventListener('click', focusAddress);
+
+let zoomDelta = 0;
+document.addEventListener('wheel', event => {
+  if (!event.ctrlKey) return;
+  event.preventDefault();
+  if (!event.target.closest?.('.terminal-host')) return;
+  event.stopPropagation();
+  zoomDelta += event.deltaY;
+  if (Math.abs(zoomDelta) < 40) return;
+  const step = zoomDelta < 0 ? 1 : -1;
+  zoomDelta = 0;
+  const base = Math.round(resolveTerminalAppearance(windowsAppearance, appearancePreferences).fontSize || 14);
+  const fontSize = Math.min(48, Math.max(8, base + step));
+  if (fontSize === base) return;
+  appearancePreferences = { ...appearancePreferences, fontSize };
+  const appearance = resolveTerminalAppearance(windowsAppearance, appearancePreferences);
+  for (const pane of terminals.values()) pane.applyAppearance(appearance);
+  saveWorkspaceLayout();
+}, { capture: true, passive: false });
+
+let dropTarget;
+function paneAt(position) {
+  const ratio = window.devicePixelRatio || 1;
+  const element = document.elementFromPoint(position.x / ratio, position.y / ratio)?.closest('.terminal-pane');
+  return element && [...terminals.values()].find(pane => pane.element === element);
+}
+function highlightDropTarget(pane) {
+  if (dropTarget === pane) return;
+  dropTarget?.element.classList.remove('is-drop-target');
+  dropTarget = pane;
+  dropTarget?.element.classList.add('is-drop-target');
+}
+api.onFileDrag({
+  over: ({ position }) => highlightDropTarget(position && paneAt(position)),
+  drop: ({ paths, position }) => {
+    const pane = position && paneAt(position);
+    highlightDropTarget(undefined);
+    if (!pane || !Array.isArray(paths)) return;
+    pane.insertPaths(paths);
+    pane.focus();
+  },
+  leave: () => highlightDropTarget(undefined),
+});
 activate(undefined);
 void refreshTree();
 const initialized = api.initialize().then(async ({ folders, home, importFolders, saved, terminalAppearance }) => {

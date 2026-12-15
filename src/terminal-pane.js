@@ -1,5 +1,7 @@
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
+import { SearchAddon } from '@xterm/addon-search';
+import { WebLinksAddon } from '@xterm/addon-web-links';
 
 const compositionSegments = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 
@@ -10,6 +12,21 @@ const defaultTheme = {
   brightBlack: '#899bae', brightRed: '#ff9da5', brightGreen: '#a0ddb4', brightYellow: '#ffd194',
   brightBlue: '#a3ccff', brightMagenta: '#dfbfff', brightCyan: '#9ee5ee', brightWhite: '#f4f8fd',
 };
+
+const searchDecorations = {
+  matchBackground: '#4a4a2a',
+  matchBorder: '#8a8a55',
+  matchOverviewRuler: '#8a8a55',
+  activeMatchBackground: '#6b5a1f',
+  activeMatchBorder: '#e8bc7f',
+  activeMatchColorOverviewRuler: '#e8bc7f',
+};
+
+// Single place that turns dropped file paths into text typed into a shell.
+export function formatDroppedPaths(paths) {
+  const quoted = paths.map(path => (/[\s&()^%!;,=`'+@$~\[\]{}]/.test(path) ? `"${path}"` : path));
+  return `${quoted.join(' ')} `;
+}
 
 export class TerminalPane {
   constructor(workspace, number, onFocus, onUpdate, onActivity, appearance = {}) {
@@ -47,7 +64,7 @@ export class TerminalPane {
     this.surface.className = 'pane-surface';
     this.host = document.createElement('div');
     this.host.className = 'terminal-host';
-    this.surface.append(this.host);
+    this.surface.append(this.host, this.createSearchBar());
     this.element.append(this.surface, this.exitActions);
     this.element.addEventListener('focusin', onFocus);
     this.host.addEventListener('contextmenu', event => this.handleContextMenu(event), { capture: true });
@@ -57,10 +74,91 @@ export class TerminalPane {
       cursorBlink: true,
       scrollback: 7000,
       windowsPty: { backend: 'conpty' },
+      allowProposedApi: true,
     });
     this.fitAddon = new FitAddon();
+    this.searchAddon = new SearchAddon();
     this.terminal.loadAddon(this.fitAddon);
+    this.terminal.loadAddon(this.searchAddon);
+    this.terminal.loadAddon(new WebLinksAddon((event, uri) => {
+      if (event.ctrlKey) window.cmdn.openUrl(uri);
+    }));
+    this.searchAddon.onDidChangeResults(({ resultIndex, resultCount }) => {
+      this.searchCount.textContent = !this.searchInput.value ? ''
+        : resultCount ? `${resultIndex + 1}/${resultCount}` : '0件';
+    });
     this.applyAppearance(appearance);
+  }
+
+  createSearchBar() {
+    const bar = document.createElement('div');
+    bar.className = 'pane-search';
+    bar.hidden = true;
+    this.searchBar = bar;
+    this.searchInput = document.createElement('input');
+    this.searchInput.type = 'text';
+    this.searchInput.placeholder = '検索';
+    this.searchInput.setAttribute('aria-label', '端末内を検索');
+    this.searchCount = document.createElement('span');
+    this.searchCount.className = 'pane-search-count';
+    const button = (label, text, action) => {
+      const element = document.createElement('button');
+      element.type = 'button';
+      element.className = 'pane-search-button';
+      element.textContent = text;
+      element.title = label;
+      element.setAttribute('aria-label', label);
+      element.addEventListener('click', action);
+      return element;
+    };
+    bar.append(this.searchInput, this.searchCount,
+      button('前へ (Shift+Enter)', '↑', () => this.findNext(true)),
+      button('次へ (Enter)', '↓', () => this.findNext(false)),
+      button('閉じる (Esc)', '×', () => this.closeSearch()));
+    this.searchInput.addEventListener('input', () => this.findNext(false, true));
+    this.searchInput.addEventListener('keydown', event => {
+      if (event.key === 'Escape') {
+        this.closeSearch();
+      } else if (event.key === 'Enter') {
+        this.findNext(event.shiftKey);
+      } else {
+        return;
+      }
+      event.preventDefault();
+    });
+    return bar;
+  }
+
+  openSearch() {
+    this.searchBar.hidden = false;
+    const selection = this.terminal.getSelection();
+    if (selection && !selection.includes('\n')) this.searchInput.value = selection;
+    this.searchInput.focus();
+    this.searchInput.select();
+    this.findNext(false, true);
+  }
+
+  closeSearch() {
+    this.searchBar.hidden = true;
+    this.searchAddon.clearDecorations();
+    this.searchCount.textContent = '';
+    this.terminal.focus();
+  }
+
+  findNext(backward, incremental = false) {
+    const term = this.searchInput.value;
+    if (!term) {
+      this.searchAddon.clearDecorations();
+      this.searchCount.textContent = '';
+      return;
+    }
+    const options = { caseSensitive: false, incremental, decorations: searchDecorations };
+    if (backward) this.searchAddon.findPrevious(term, options);
+    else this.searchAddon.findNext(term, options);
+  }
+
+  insertPaths(paths) {
+    if (this.running && paths.length) window.cmdn.writeTerminal(this.id, formatDroppedPaths(paths));
   }
 
   applyAppearance(appearance) {
@@ -202,7 +300,9 @@ export class TerminalPane {
   handleKey(event) {
     if (event.type !== 'keydown' || !event.ctrlKey || event.altKey) return true;
     const key = event.key.toLowerCase();
-    if (key === 'c' && (event.shiftKey || this.terminal.hasSelection())) {
+    if (key === 'f' && event.shiftKey) {
+      this.openSearch();
+    } else if (key === 'c' && (event.shiftKey || this.terminal.hasSelection())) {
       if (this.terminal.hasSelection()) window.cmdn.writeClipboard(this.terminal.getSelection());
     } else if (key === 'v' && event.shiftKey) {
       this.pasteClipboard();

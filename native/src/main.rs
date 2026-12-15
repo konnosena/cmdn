@@ -156,6 +156,21 @@ fn set_clipboard_text(text: String) -> Result<(), arboard::Error> {
     arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text))
 }
 
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    if !is_web_url(&url) {
+        return Err("Only http and https URLs can be opened".into());
+    }
+    shell_open(&url);
+    Ok(())
+}
+
+fn is_web_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://"))
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 fn open_in_explorer(path: &str) {
     shell_open(&path.replace('/', "\\"));
 }
@@ -436,7 +451,7 @@ fn main() {
                 .decorations(false)
                 .shadow(true)
                 .visible(false)
-                .drag_and_drop(false)
+                .drag_and_drop(true)
                 .browser_accelerator_keys(false)
                 .on_navigation(|url| {
                     url.scheme() == "http" && url.host_str() == Some("tauri.localhost")
@@ -467,6 +482,7 @@ fn main() {
             terminal_close,
             read_clipboard,
             write_clipboard,
+            open_url,
             window_action,
         ])
         .build(tauri::generate_context!())
