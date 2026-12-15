@@ -8,6 +8,7 @@ let onTerminalExit;
 let revision = 0;
 const shells = ['cmd', 'powershell', 'wsl'];
 const tabNameLength = 40;
+const powershellNames = ['PowerShell', 'Windows PowerShell'];
 
 async function call(command, args) {
   try {
@@ -107,8 +108,16 @@ function terminalInput(id, command, args) {
 window.cmdn = {
   async initialize() {
     await Promise.all(subscriptions);
-    const { saved, appearance, ...launch } = await call('initialize');
-    return { ...launch, saved: readWorkspace(saved), terminalAppearance: readTerminalAppearance(appearance) };
+    const { saved, appearance, shells, ...launch } = await call('initialize');
+    return {
+      ...launch,
+      saved: readWorkspace(saved),
+      terminalAppearance: readTerminalAppearance(appearance),
+      shells: {
+        powershell: powershellNames.includes(shells?.powershell) ? shells.powershell : powershellNames[0],
+        wsl: shells?.wsl === true,
+      },
+    };
   },
   roots: () => call('folder_roots'),
   async folders(directory) {
@@ -121,7 +130,6 @@ window.cmdn = {
   showFolderMenu: directory => send('show_menu', { kind: 'folder', target: directory }),
   showWorkspaceMenu: (target, path) => send('show_menu', { kind: 'workspace', target, path }),
   showTabMenu: target => send('show_menu', { kind: 'tab', target }),
-  showNewTabMenu: () => send('show_menu', { kind: 'new-tab' }),
   tabNameLength,
   onOpenFolder: callback => subscribe('open-folder', ({ directory, preset, shell }) => {
     callback(directory, preset, shells.includes(shell) ? shell : undefined);
@@ -129,9 +137,6 @@ window.cmdn = {
   onCloseWorkspace: callback => subscribe('close-workspace', callback),
   onCloseTab: callback => subscribe('close-tab', callback),
   onRenameTab: callback => subscribe('rename-tab', callback),
-  onNewTab: callback => subscribe('new-tab', shell => {
-    if (shells.includes(shell)) callback(shell);
-  }),
   onImportFolders: callback => subscribe('import-folders', callback),
   onRefreshFolders: callback => subscribe('refresh-folders', callback),
   onTerminalAppearance: callback => subscribe('terminal-appearance', callback),

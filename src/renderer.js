@@ -18,6 +18,9 @@ const terminalArea = get('terminal-area');
 const tabList = get('cmd-tabs');
 const workspaceList = get('workspace-list');
 const closePaneButton = get('close-pane');
+const newTabSplit = get('new-tab-split');
+const newTabMenu = get('new-tab-menu');
+const newTabMenuButton = get('new-tab-menu-button');
 const workspaces = new Map();
 const terminals = new Map();
 let current;
@@ -30,6 +33,8 @@ let appearancePreferences;
 let restoring = true;
 let importing = false;
 let refreshing = false;
+// The shells in the new-tab menu, in the order of their Ctrl+Shift+number keys.
+let newTabShells = [];
 
 const tree = new FolderTree(get('folder-tree'), showError);
 
@@ -37,6 +42,7 @@ for (const [id, glyph] of Object.entries({
   'address-icon': 'folder', 'address-go': 'arrow',
   'toggle-explorer': 'sidebar', 'app-menu': 'menu', 'empty-icon': 'terminal',
   'split-right': 'right', 'split-bottom': 'bottom', 'close-pane': 'removePane', 'add-cmd-tab': 'plus',
+  'new-tab-menu-button': 'chevronDown',
 })) {
   get(id).prepend(icon(glyph));
 }
@@ -59,6 +65,94 @@ function openTerminalAppearance() {
     appearanceForm.elements.namedItem(name).value = value ?? '';
   }
   appearanceDialog.showModal();
+}
+
+function newTabMenuItems() {
+  return [...newTabMenu.querySelectorAll('[role=menuitem]')];
+}
+
+function closeNewTabMenu(focusButton = false) {
+  if (newTabMenu.hidden) return;
+  newTabMenu.hidden = true;
+  newTabMenuButton.setAttribute('aria-expanded', 'false');
+  if (focusButton) newTabMenuButton.focus();
+}
+
+// Opened by the mouse, the menu itself takes focus so that no row is highlighted.
+function openNewTabMenu(focus = 'menu') {
+  if (!current || newTabMenuButton.disabled) return;
+  newTabMenu.hidden = false;
+  newTabMenuButton.setAttribute('aria-expanded', 'true');
+  // Align with the split button and keep the whole menu inside the window.
+  const anchor = newTabSplit.getBoundingClientRect();
+  newTabMenu.style.left = '0px';
+  const left = Math.min(anchor.left, window.innerWidth - newTabMenu.offsetWidth - 8);
+  newTabMenu.style.left = `${Math.max(8, left)}px`;
+  newTabMenu.style.top = `${anchor.bottom + 4}px`;
+  const items = newTabMenuItems();
+  ({ first: items[0], last: items.at(-1) }[focus] || newTabMenu).focus();
+}
+
+function toggleNewTabMenu(event) {
+  if (newTabMenu.hidden) openNewTabMenu(event.detail === 0 ? 'first' : 'menu');
+  else closeNewTabMenu(true);
+}
+
+function newTabMenuItem(glyph, label, shortcut, keys, run) {
+  const item = document.createElement('button');
+  item.className = 'new-tab-menu-item';
+  item.type = 'button';
+  item.tabIndex = -1;
+  item.setAttribute('role', 'menuitem');
+  item.setAttribute('aria-keyshortcuts', keys);
+  const mark = icon(glyph);
+  mark.classList.add('new-tab-menu-icon');
+  mark.dataset.shell = glyph;
+  const name = document.createElement('span');
+  name.className = 'new-tab-menu-label truncate';
+  name.textContent = label;
+  const keyText = document.createElement('span');
+  keyText.className = 'new-tab-menu-shortcut';
+  keyText.setAttribute('aria-hidden', 'true');
+  keyText.textContent = shortcut;
+  item.append(mark, name, keyText);
+  item.addEventListener('click', run);
+  item.addEventListener('pointermove', () => {
+    if (document.activeElement !== item) item.focus();
+  });
+  item.addEventListener('pointerleave', () => {
+    if (document.activeElement === item) newTabMenu.focus();
+  });
+  return item;
+}
+
+function openShellTab(shell) {
+  if (current) openTab(current, 'single', shell);
+}
+
+function renderNewTabMenu({ powershell, wsl }) {
+  newTabShells = ['cmd', 'powershell', ...(wsl ? ['wsl'] : [])];
+  const names = { cmd: 'コマンド プロンプト', powershell, wsl: 'WSL' };
+  const separator = document.createElement('div');
+  separator.className = 'new-tab-menu-separator';
+  separator.setAttribute('role', 'separator');
+  newTabMenu.replaceChildren(
+    ...newTabShells.map((shell, index) => newTabMenuItem(shell, names[shell],
+      `Ctrl+Shift+${index + 1}`, `Control+Shift+${index + 1}`, () => {
+        closeNewTabMenu();
+        openShellTab(shell);
+      })),
+    separator,
+    newTabMenuItem('settings', '表示設定', 'Ctrl+,', 'Control+Comma', () => {
+      // The dialog returns focus to the menu button when it closes.
+      closeNewTabMenu(true);
+      openTerminalAppearance();
+    }),
+  );
+  const label = `シェルを選んでタブを追加 (Ctrl+Shift+1～${newTabShells.length})`;
+  newTabMenuButton.title = label;
+  newTabMenuButton.setAttribute('aria-label', label);
+  newTabMenuButton.disabled = false;
 }
 
 function setNotice(message, kind = '') {
@@ -151,8 +245,12 @@ function renderTabs(workspace) {
   tabList.replaceChildren();
   for (const tab of workspace?.tabs || []) {
     const active = workspace.activeTab === tab;
+    // The close button cannot sit inside the tab button, so both share a wrapper.
+    const item = document.createElement('div');
+    item.className = active ? 'cmd-tab is-current' : 'cmd-tab';
+    item.setAttribute('role', 'presentation');
     const select = document.createElement('button');
-    select.className = active ? 'cmd-tab is-current' : 'cmd-tab';
+    select.className = 'cmd-tab-select';
     select.id = `${tab.layoutElement.id}-tab`;
     select.type = 'button';
     select.tabIndex = active ? 0 : -1;
@@ -178,11 +276,30 @@ function renderTabs(workspace) {
     // Keep the current tab's button so that a double click reaches it.
     select.addEventListener('click', () => active ? tab.activePane?.focus() : activateTab(tab));
     select.addEventListener('dblclick', () => renameTab(tab));
-    select.addEventListener('contextmenu', event => {
+    const close = document.createElement('button');
+    close.className = 'cmd-tab-close';
+    close.type = 'button';
+    // Keyboard users close tabs with Ctrl+Shift+W or the tab's context menu.
+    close.tabIndex = -1;
+    close.title = 'タブを閉じる';
+    close.setAttribute('aria-label', 'タブを閉じる');
+    close.append(icon('close'));
+    close.addEventListener('click', () => closeTab(tab));
+    item.append(select, close);
+    item.addEventListener('contextmenu', event => {
       event.preventDefault();
       api.showTabMenu(tab.layoutElement.id);
     });
-    tabList.append(select);
+    // Stop the middle button from starting autoscroll, and close the tab on its click.
+    item.addEventListener('mousedown', event => {
+      if (event.button === 1) event.preventDefault();
+    });
+    item.addEventListener('auxclick', event => {
+      if (event.button !== 1) return;
+      event.preventDefault();
+      closeTab(tab);
+    });
+    tabList.append(item);
   }
   tabList.querySelector('[aria-selected=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
@@ -191,7 +308,8 @@ function renameTab(tab) {
   if (tab.workspace !== current) return;
   if (current.activeTab !== tab) activateTab(tab, false);
   const button = get(`${tab.layoutElement.id}-tab`);
-  if (!button || button.hidden) return;
+  const item = button?.closest('.cmd-tab');
+  if (!item || item.hidden) return;
   const input = document.createElement('input');
   input.className = 'cmd-tab-name';
   input.value = tab.name || '';
@@ -211,7 +329,7 @@ function renameTab(tab) {
       button.title = tab.name ? `${tab.name} (${shellNames})` : shellNames;
       saveWorkspaceLayout();
     }
-    button.hidden = false;
+    item.hidden = false;
     input.remove();
     if (focus && current?.activeTab === tab) tab.activePane?.focus();
   };
@@ -221,8 +339,8 @@ function renameTab(tab) {
     finish(event.key === 'Enter', true);
   });
   input.addEventListener('blur', () => finish(true, false));
-  button.hidden = true;
-  button.after(input);
+  item.hidden = true;
+  item.after(input);
   input.focus();
   input.select();
 }
@@ -374,6 +492,7 @@ function saveWorkspaceLayout() {
 }
 
 function activate(workspace, focus = true, reveal = true) {
+  closeNewTabMenu();
   if (current && current !== workspace) {
     if (current.activeTab) current.activeTab.layoutElement.hidden = true;
     current.row.classList.remove('is-current');
@@ -660,20 +779,39 @@ function paneInDirection(tab, key) {
   return best?.pane;
 }
 
+// Shift turns digits into symbols, so input without a code needs these.
+const shiftedDigits = { '!': '1', '"': '2', '@': '2', '#': '3' };
+
 function handleShortcut(event) {
-  if (event.isComposing || !current || document.querySelector('dialog[open]')) return;
+  if (event.isComposing || document.querySelector('dialog[open]')) return;
   const { target } = event;
   if (target instanceof Element && !target.classList.contains('xterm-helper-textarea')
     && target.matches('input, textarea, select, [contenteditable]:not([contenteditable=false])')) return;
   if (terminalArea.closest('.app-columns').inert) return;
 
+  const ctrl = event.ctrlKey && !event.altKey && !event.metaKey;
+  if (ctrl && !event.shiftKey && (event.code ? event.code === 'Comma' : event.key === ',')) {
+    event.preventDefault();
+    event.stopPropagation();
+    closeNewTabMenu();
+    void initialized.then(openTerminalAppearance);
+    return;
+  }
+  if (!current) return;
+
   const tab = current.activeTab;
   const tabs = current.tabs;
-  const ctrl = event.ctrlKey && !event.altKey && !event.metaKey;
   // Prefer the physical key, but synthesized input may have no code.
-  const key = /^(Key|Digit)/.test(event.code) ? event.code.replace(/^(Key|Digit)/, '') : event.key.toUpperCase();
+  const key = /^(Key|Digit)/.test(event.code) ? event.code.replace(/^(Key|Digit)/, '')
+    : (event.shiftKey && shiftedDigits[event.key]) || event.key.toUpperCase();
   let action;
-  if (ctrl && event.shiftKey && ['T', 'W', 'D', 'E'].includes(key)) {
+  if (ctrl && event.shiftKey && /^[1-9]$/.test(key) && newTabShells[key - 1]) {
+    const shell = newTabShells[key - 1];
+    action = event.repeat ? () => {} : () => {
+      closeNewTabMenu();
+      openShellTab(shell);
+    };
+  } else if (ctrl && event.shiftKey && ['T', 'W', 'D', 'E'].includes(key)) {
     const command = {
       T: () => openTab(current, 'single', tab?.activePane?.shell),
       W: () => tab && closePaneOrTab(tab),
@@ -756,7 +894,6 @@ async function refreshTree() {
 }
 
 api.onOpenFolder((directory, preset, shell) => void initialized.then(() => enqueueFolder(directory, { preset, shell })));
-api.onNewTab(shell => void initialized.then(() => current && openTab(current, 'single', shell)));
 api.onRenameTab(id => {
   const tab = current?.tabs.find(tab => tab.layoutElement.id === id);
   if (tab) renameTab(tab);
@@ -814,11 +951,47 @@ appearanceForm.addEventListener('submit', event => {
 get('split-right').addEventListener('click', () => addPane(current.activeTab, 'right'));
 get('split-bottom').addEventListener('click', () => addPane(current.activeTab, 'bottom'));
 closePaneButton.addEventListener('click', () => closeActivePane(current?.activeTab));
-get('add-cmd-tab').addEventListener('click', () => openTab(current, 'single'));
+get('add-cmd-tab').addEventListener('click', () => {
+  closeNewTabMenu();
+  openShellTab('cmd');
+});
 get('add-cmd-tab').addEventListener('contextmenu', event => {
   event.preventDefault();
-  if (current) api.showNewTabMenu();
+  if (newTabMenu.hidden) openNewTabMenu();
 });
+newTabMenuButton.addEventListener('click', toggleNewTabMenu);
+newTabMenuButton.addEventListener('keydown', event => {
+  if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+  event.preventDefault();
+  if (newTabMenu.hidden) openNewTabMenu(event.key === 'ArrowUp' ? 'last' : 'first');
+  else (event.key === 'ArrowUp' ? newTabMenuItems().at(-1) : newTabMenuItems()[0])?.focus();
+});
+newTabMenu.addEventListener('keydown', event => {
+  const items = newTabMenuItems();
+  const index = items.indexOf(document.activeElement);
+  const next = {
+    ArrowDown: items[(index + 1) % items.length],
+    ArrowUp: index < 0 ? items.at(-1) : items[(index - 1 + items.length) % items.length],
+    Home: items[0],
+    End: items.at(-1),
+  }[event.key];
+  if (next) {
+    event.preventDefault();
+    next.focus();
+  } else if (event.key === 'Escape' || event.key === 'Tab') {
+    event.preventDefault();
+    closeNewTabMenu(true);
+  }
+});
+newTabMenu.addEventListener('focusout', event => {
+  const next = event.relatedTarget;
+  if (next && !newTabMenu.contains(next) && !newTabSplit.contains(next)) closeNewTabMenu();
+});
+document.addEventListener('pointerdown', event => {
+  if (!newTabMenu.contains(event.target) && !newTabSplit.contains(event.target)) closeNewTabMenu();
+}, true);
+window.addEventListener('blur', () => closeNewTabMenu());
+window.addEventListener('resize', () => closeNewTabMenu());
 window.addEventListener('keydown', handleShortcut, true);
 workspaceList.addEventListener('pointermove', event => {
   if (workspaceDrag?.pointerId !== event.pointerId) return;
@@ -907,7 +1080,8 @@ api.onFileDrag({
 });
 activate(undefined);
 void refreshTree();
-const initialized = api.initialize().then(async ({ folders, home, importFolders, saved, terminalAppearance }) => {
+const initialized = api.initialize().then(async ({ folders, home, importFolders, saved, terminalAppearance, shells }) => {
+  renderNewTabMenu(shells);
   setExplorerVisible(saved.explorerVisible);
   explorerToggle.disabled = false;
   windowsAppearance = terminalAppearance;

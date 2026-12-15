@@ -142,9 +142,14 @@ svg { width: 17px; height: 17px; display: block; flex: none; }
 .toolbar-button svg { width: 15px; height: 15px; color: var(--secondary); }
 .cmd-tab-bar { display: flex; align-items: flex-end; gap: 5px; min-width: 0; padding: 4px 8px 0; background: var(--background); box-shadow: inset 0 -1px var(--line); }
 .cmd-tabs { display: flex; gap: 3px; min-width: 0; overflow-x: auto; scrollbar-width: thin; scrollbar-color: var(--scroll-thumb) transparent; }
-.cmd-tab { display: flex; flex: none; align-items: center; justify-content: center; gap: 6px; height: 31px; min-width: 74px; padding: 0 12px; border: 1px solid transparent; border-radius: 7px 7px 0 0; color: var(--secondary); }
-.cmd-tab:hover { background: var(--hover); }
+.cmd-tab { display: flex; flex: none; align-items: center; height: 31px; min-width: 74px; border: 1px solid transparent; border-radius: 7px 7px 0 0; color: var(--secondary); }
+.cmd-tab:hover { background: var(--hover); color: var(--text); }
 .cmd-tab.is-current { background: var(--background); border-color: var(--control-border); border-bottom-color: var(--background); color: var(--text); font-weight: 600; }
+.cmd-tab-select { display: flex; flex: 1; align-items: center; justify-content: center; gap: 6px; min-width: 0; height: 100%; padding: 0 6px 0 12px; border-radius: 6px 6px 0 0; }
+.cmd-tab-close { display: grid; place-items: center; flex: none; width: 20px; height: 20px; margin-right: 6px; padding: 0; border-radius: 4px; color: var(--secondary); visibility: hidden; }
+.cmd-tab.is-current .cmd-tab-close, .cmd-tab:hover .cmd-tab-close { visibility: visible; }
+.cmd-tab-close:hover { background: #ffffff1f; color: var(--text); }
+.cmd-tab-close svg { width: 12px; height: 12px; }
 .cmd-tab-shells { display: flex; flex: none; gap: 3px; }
 .cmd-tab-shell { flex: none; width: 15px; height: 15px; }
 .cmd-tab-shell[data-shell=cmd] { color: var(--shell-cmd); }
@@ -153,7 +158,43 @@ svg { width: 17px; height: 17px; display: block; flex: none; }
 .cmd-tab-label { max-width: 16em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cmd-tab-name { flex: none; width: 14em; height: 31px; padding: 0 11px; border: 1px solid var(--highlight); border-radius: 7px 7px 0 0; outline: 0; background: var(--background); color: var(--text); font-weight: 600; }
 .cmd-tab-name::placeholder { color: var(--secondary); }
-#add-cmd-tab { margin-bottom: 3px; }
+.new-tab-split { display: flex; flex: none; align-items: center; height: 28px; margin-bottom: 2px; border-radius: 6px; }
+.new-tab-split:has(:not(:disabled):hover), .new-tab-split:has([aria-expanded=true]) { background: var(--hover); }
+.new-tab-button { display: grid; place-items: center; height: 100%; padding: 0; color: var(--secondary); }
+.new-tab-button:not(:disabled):hover, .new-tab-button[aria-expanded=true] { background: #ffffff14; color: var(--text); }
+#add-cmd-tab { width: 34px; border-radius: 6px 0 0 6px; }
+#add-cmd-tab svg { width: 16px; height: 16px; }
+#new-tab-menu-button { width: 26px; border-radius: 0 6px 6px 0; }
+#new-tab-menu-button svg { width: 13px; height: 13px; }
+.new-tab-separator { flex: none; width: 1px; height: 16px; background: var(--control-border); }
+.new-tab-menu {
+  position: fixed;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  min-width: 300px;
+  max-width: calc(100vw - 16px);
+  padding: 4px;
+  border: 1px solid #3d3d3d;
+  border-radius: 8px;
+  background: #2b2b2b;
+  box-shadow: 0 8px 24px #000c, 0 2px 6px #0008;
+  font-size: 14px;
+  user-select: none;
+}
+.new-tab-menu-item { display: flex; align-items: center; gap: 12px; height: 40px; padding: 0 12px; border-radius: 4px; color: var(--text); text-align: left; }
+.new-tab-menu:focus { outline: 0; }
+/* Hovering moves focus, so focus alone marks the selected row. */
+.new-tab-menu-item:focus { background: #ffffff14; }
+.new-tab-menu-item:focus-visible { outline: 0; box-shadow: inset 0 0 0 1px var(--secondary); }
+.new-tab-menu-item:active { background: #ffffff0d; }
+.new-tab-menu-icon { width: 18px; height: 18px; color: var(--secondary); }
+.new-tab-menu-icon[data-shell=cmd] { color: var(--shell-cmd); }
+.new-tab-menu-icon[data-shell=powershell] { color: var(--shell-powershell); }
+.new-tab-menu-icon[data-shell=wsl] { color: var(--shell-wsl); }
+.new-tab-menu-label { flex: 1; }
+.new-tab-menu-shortcut { flex: none; margin-left: 24px; color: var(--secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
+.new-tab-menu-separator { height: 1px; margin: 4px 0; background: #3d3d3d; }
 .terminal-area { position: relative; flex: 1; min-height: 0; background: var(--background); }
 .workspace-layout { position: absolute; inset: 9px; }
 .workspace-layout:has(> .terminal-pane) { inset: 0; }

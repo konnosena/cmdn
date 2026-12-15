@@ -283,6 +283,18 @@ pub fn wsl_available(system: &Path) -> bool {
     system.join("wsl.exe").is_file()
 }
 
+/// PowerShell 7 when it is on PATH, otherwise Windows PowerShell 5.1, with the
+/// name the new-tab menu shows for it.
+pub fn powershell(system: &Path) -> (PathBuf, &'static str) {
+    match find_on_path("pwsh.exe") {
+        Some(program) => (program, "PowerShell"),
+        None => (
+            system.join(r"WindowsPowerShell\v1.0\powershell.exe"),
+            "Windows PowerShell",
+        ),
+    }
+}
+
 fn find_on_path(name: &str) -> Option<PathBuf> {
     env::split_paths(&env::var_os("PATH")?)
         .filter(|directory| directory.is_absolute())
@@ -312,8 +324,7 @@ fn shell_command(
     let mut command = match shell {
         Shell::Cmd => return Ok(cmd(system, directory)),
         Shell::Powershell => {
-            let program = find_on_path("pwsh.exe")
-                .unwrap_or_else(|| system.join(r"WindowsPowerShell\v1.0\powershell.exe"));
+            let (program, _) = powershell(system);
             let mut command = CommandBuilder::new(program);
             // PowerShell keeps its title at the prompt, so mark each prompt as
             // cmd does with its title. This wraps the profile's prompt.

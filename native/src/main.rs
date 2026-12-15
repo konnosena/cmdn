@@ -50,6 +50,14 @@ struct InitialState {
     import_folders: bool,
     saved: Value,
     appearance: Appearance,
+    shells: AvailableShells,
+}
+
+/// The shells the new-tab menu offers besides cmd.
+#[derive(Serialize)]
+struct AvailableShells {
+    powershell: &'static str,
+    wsl: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -117,6 +125,10 @@ async fn initialize(
         import_folders,
         saved,
         appearance,
+        shells: AvailableShells {
+            powershell: powershell(&state.system).1,
+            wsl: wsl_available(&state.system),
+        },
     })
 }
 
@@ -248,11 +260,6 @@ fn show_menu(
                 });
             with_path_items(builder.separator(), &path)
         }
-        ("new-tab", _) => {
-            shells(&state.system).fold(MenuBuilder::new(&window), |builder, (id, _, label)| {
-                builder.text(format!("new-tab:{id}"), format!("{label}タブを追加"))
-            })
-        }
         ("workspace", Some(key)) => {
             let builder = match &path {
                 Some(path) => with_path_items(MenuBuilder::new(&window), path).separator(),
@@ -354,10 +361,7 @@ fn finish_quit(app: AppHandle, terminals: Terminals, remaining: Option<usize>) {
 fn menu_event(app: &AppHandle, event: MenuEvent) {
     let id = event.id().as_ref();
     if let Some((kind, value)) = id.split_once(':') {
-        if matches!(
-            kind,
-            "close-workspace" | "close-tab" | "rename-tab" | "new-tab"
-        ) {
+        if matches!(kind, "close-workspace" | "close-tab" | "rename-tab") {
             let _ = app.emit(kind, value);
         } else if kind == "copy-path" {
             let _ = set_clipboard_text(value.into());

@@ -33,7 +33,11 @@
     <section class="terminal-section" aria-label="コマンド プロンプト">
       <div id="cmd-tab-bar" class="cmd-tab-bar" hidden>
         <div id="cmd-tabs" class="cmd-tabs" role="tablist" aria-label="cmdタブ"></div>
-        <button id="add-cmd-tab" class="icon-button" type="button" title="cmdタブを追加 (Ctrl+Shift+T)" aria-label="cmdタブを追加 (Ctrl+Shift+T)"></button>
+        <div id="new-tab-split" class="new-tab-split" role="group" aria-label="新しいタブ">
+          <button id="add-cmd-tab" class="new-tab-button" type="button" title="cmdタブを追加 (Ctrl+Shift+1)" aria-label="cmdタブを追加 (Ctrl+Shift+1)"></button>
+          <span class="new-tab-separator" aria-hidden="true"></span>
+          <button id="new-tab-menu-button" class="new-tab-button" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="new-tab-menu" title="シェルを選んでタブを追加" aria-label="シェルを選んでタブを追加" disabled></button>
+        </div>
         <div class="terminal-actions">
           <button id="split-right" class="icon-button" type="button" title="左右に分割 (Ctrl+Shift+D)" aria-label="左右に分割 (Ctrl+Shift+D)"></button>
           <button id="split-bottom" class="icon-button" type="button" title="上下に分割 (Ctrl+Shift+E)" aria-label="上下に分割 (Ctrl+Shift+E)"></button>
@@ -48,6 +52,7 @@
       </div>
     </section>
   </main>
+  <div id="new-tab-menu" class="new-tab-menu" role="menu" aria-label="新しいタブ" tabindex="-1" hidden></div>
   <footer class="status-bar">
     <div id="notice" class="notice" role="status"></div>
     <div id="terminal-status" class="terminal-status"></div>
