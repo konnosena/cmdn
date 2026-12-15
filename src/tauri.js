@@ -154,6 +154,7 @@ window.cmdn = {
   onTerminalExit: callback => { onTerminalExit = callback; },
   pasteClipboard: () => call('paste_clipboard'),
   writeClipboard: text => send('write_clipboard', { text }),
+  openElevated: (shell, directory) => call('open_elevated', { shell, directory }),
   openUrl: url => send('open_url', { url }),
   onFileDrag: ({ over, drop, leave }) => {
     subscribe('tauri://drag-enter', over);

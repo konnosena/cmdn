@@ -34,7 +34,7 @@ let restoring = true;
 let importing = false;
 let refreshing = false;
 // The shells in the new-tab menu, in the order of their Ctrl+Shift+number keys.
-let newTabShells = [];
+let newTabEntries = [];
 
 const tree = new FolderTree(get('folder-tree'), showError);
 
@@ -98,7 +98,7 @@ function toggleNewTabMenu(event) {
   else closeNewTabMenu(true);
 }
 
-function newTabMenuItem(glyph, label, shortcut, keys, run) {
+function newTabMenuItem(glyph, label, shortcut, keys, run, elevated = false) {
   const item = document.createElement('button');
   item.className = 'new-tab-menu-item';
   item.type = 'button';
@@ -115,7 +115,16 @@ function newTabMenuItem(glyph, label, shortcut, keys, run) {
   keyText.className = 'new-tab-menu-shortcut';
   keyText.setAttribute('aria-hidden', 'true');
   keyText.textContent = shortcut;
-  item.append(mark, name, keyText);
+  let leading = mark;
+  if (elevated) {
+    leading = document.createElement('span');
+    leading.className = 'new-tab-menu-icon-wrap';
+    const badge = icon('shield');
+    badge.classList.add('new-tab-menu-badge');
+    leading.append(mark, badge);
+    item.title = '別ウィンドウで開きます';
+  }
+  item.append(leading, name, keyText);
   item.addEventListener('click', run);
   item.addEventListener('pointermove', () => {
     if (document.activeElement !== item) item.focus();
@@ -126,30 +135,50 @@ function newTabMenuItem(glyph, label, shortcut, keys, run) {
   return item;
 }
 
-function openShellTab(shell) {
-  if (current) openTab(current, 'single', shell);
+function openShellTab({ shell, elevated }) {
+  if (!current) return;
+  if (elevated) {
+    // An elevated shell cannot live in a tab, so it opens in its own window after UAC.
+    api.openElevated(shell, current.path).catch(error => showError(error.message));
+  } else {
+    openTab(current, 'single', shell);
+  }
 }
 
 function renderNewTabMenu({ powershell, wsl }) {
-  newTabShells = ['cmd', 'powershell', ...(wsl ? ['wsl'] : [])];
   const names = { cmd: 'コマンド プロンプト', powershell, wsl: 'WSL' };
-  const separator = document.createElement('div');
-  separator.className = 'new-tab-menu-separator';
-  separator.setAttribute('role', 'separator');
+  const entry = (shell, elevated = false) => ({
+    shell, elevated, label: elevated ? `${names[shell]} (管理者)` : names[shell],
+  });
+  const normal = ['cmd', 'powershell', ...(wsl ? ['wsl'] : [])].map(shell => entry(shell));
+  const elevated = ['cmd', 'powershell'].map(shell => entry(shell, true));
+  // Ctrl+Shift+N follows the menu order, so number the rows once from this list.
+  newTabEntries = [...normal, ...elevated];
+  const row = item => {
+    const number = newTabEntries.indexOf(item) + 1;
+    return newTabMenuItem(item.shell, item.label, `Ctrl+Shift+${number}`, `Control+Shift+${number}`, () => {
+      closeNewTabMenu();
+      openShellTab(item);
+    }, item.elevated);
+  };
+  const separator = () => {
+    const line = document.createElement('div');
+    line.className = 'new-tab-menu-separator';
+    line.setAttribute('role', 'separator');
+    return line;
+  };
   newTabMenu.replaceChildren(
-    ...newTabShells.map((shell, index) => newTabMenuItem(shell, names[shell],
-      `Ctrl+Shift+${index + 1}`, `Control+Shift+${index + 1}`, () => {
-        closeNewTabMenu();
-        openShellTab(shell);
-      })),
-    separator,
+    ...normal.map(row),
+    separator(),
+    ...elevated.map(row),
+    separator(),
     newTabMenuItem('settings', '表示設定', 'Ctrl+,', 'Control+Comma', () => {
       // The dialog returns focus to the menu button when it closes.
       closeNewTabMenu(true);
       openTerminalAppearance();
     }),
   );
-  const label = `シェルを選んでタブを追加 (Ctrl+Shift+1～${newTabShells.length})`;
+  const label = `シェルを選んでタブを追加 (Ctrl+Shift+1～${newTabEntries.length})`;
   newTabMenuButton.title = label;
   newTabMenuButton.setAttribute('aria-label', label);
   newTabMenuButton.disabled = false;
@@ -805,11 +834,11 @@ function handleShortcut(event) {
   const key = /^(Key|Digit)/.test(event.code) ? event.code.replace(/^(Key|Digit)/, '')
     : (event.shiftKey && shiftedDigits[event.key]) || event.key.toUpperCase();
   let action;
-  if (ctrl && event.shiftKey && /^[1-9]$/.test(key) && newTabShells[key - 1]) {
-    const shell = newTabShells[key - 1];
+  if (ctrl && event.shiftKey && /^[1-9]$/.test(key) && newTabEntries[key - 1]) {
+    const entry = newTabEntries[key - 1];
     action = event.repeat ? () => {} : () => {
       closeNewTabMenu();
-      openShellTab(shell);
+      openShellTab(entry);
     };
   } else if (ctrl && event.shiftKey && ['T', 'W', 'D', 'E'].includes(key)) {
     const command = {
@@ -953,7 +982,7 @@ get('split-bottom').addEventListener('click', () => addPane(current.activeTab, '
 closePaneButton.addEventListener('click', () => closeActivePane(current?.activeTab));
 get('add-cmd-tab').addEventListener('click', () => {
   closeNewTabMenu();
-  openShellTab('cmd');
+  openShellTab({ shell: 'cmd' });
 });
 get('add-cmd-tab').addEventListener('contextmenu', event => {
   event.preventDefault();

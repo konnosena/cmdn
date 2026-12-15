@@ -2,6 +2,7 @@
 
 mod appearance;
 mod clipboard;
+mod elevated;
 mod folders;
 mod terminal;
 mod update;
@@ -540,6 +541,7 @@ fn main() {
             clipboard::paste_clipboard,
             write_clipboard,
             open_url,
+            elevated::open_elevated,
             window_action,
         ])
         .build(tauri::generate_context!())
