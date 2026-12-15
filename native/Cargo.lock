@@ -505,7 +505,7 @@ dependencies = [
 
 [[package]]
 name = "cmdn"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "arboard",
  "portable-pty",
