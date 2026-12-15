@@ -211,7 +211,7 @@ function mountWorkspaceRow(workspace) {
   });
   row.addEventListener('contextmenu', event => {
     event.preventDefault();
-    api.showWorkspaceMenu(workspace.key);
+    api.showWorkspaceMenu(workspace.key, workspace.path);
   });
   row.append(button);
   workspaceList.append(row);

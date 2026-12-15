@@ -114,7 +114,7 @@ window.cmdn = {
   externalFolders: () => call('external_folders'),
   showAppMenu: () => send('show_menu', { kind: 'app' }),
   showFolderMenu: directory => send('show_menu', { kind: 'folder', target: directory }),
-  showWorkspaceMenu: target => send('show_menu', { kind: 'workspace', target }),
+  showWorkspaceMenu: (target, path) => send('show_menu', { kind: 'workspace', target, path }),
   showTabMenu: target => send('show_menu', { kind: 'tab', target }),
   onOpenFolder: callback => subscribe('open-folder', ({ directory, preset }) => callback(directory, preset)),
   onCloseWorkspace: callback => subscribe('close-workspace', callback),

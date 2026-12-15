@@ -10,14 +10,17 @@ use serde::Serialize;
 use serde_json::Value;
 use tauri::{
     AppHandle, Emitter, Manager, State, Theme, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
-    WindowEvent,
+    WindowEvent, Wry,
     menu::{MenuBuilder, MenuEvent},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     webview::NewWindowResponse,
     window::Color,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MessageBoxW,
+use windows_sys::Win32::UI::{
+    Shell::ShellExecuteW,
+    WindowsAndMessaging::{
+        IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MessageBoxW, SW_SHOWNORMAL,
+    },
 };
 
 use crate::{appearance::Appearance, folders::*, terminal::*};
@@ -144,9 +147,26 @@ fn read_clipboard() -> String {
 
 #[tauri::command]
 fn write_clipboard(text: String) -> Result<(), String> {
-    arboard::Clipboard::new()
-        .and_then(|mut clipboard| clipboard.set_text(text))
-        .map_err(|error| error.to_string())
+    set_clipboard_text(text).map_err(|error| error.to_string())
+}
+
+fn set_clipboard_text(text: String) -> Result<(), arboard::Error> {
+    arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text))
+}
+
+fn open_in_explorer(path: &str) {
+    let path: Vec<u16> = path.replace('/', "\\").encode_utf16().chain([0]).collect();
+    let verb: Vec<u16> = "open".encode_utf16().chain([0]).collect();
+    unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            verb.as_ptr(),
+            path.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
 }
 
 const PRESETS: [(&str, &str); 4] = [
@@ -156,17 +176,40 @@ const PRESETS: [(&str, &str); 4] = [
     ("grid", "cmdを4分割で開く（縦横）"),
 ];
 
+fn with_path_items<'a>(
+    builder: MenuBuilder<'a, Wry, WebviewWindow>,
+    path: &str,
+) -> MenuBuilder<'a, Wry, WebviewWindow> {
+    builder
+        .text(format!("copy-path:{path}"), "パスをコピー")
+        .text(format!("open-explorer:{path}"), "エクスプローラーで開く")
+}
+
 #[tauri::command]
-fn show_menu(window: WebviewWindow, kind: &str, target: Option<String>) -> Result<(), String> {
+fn show_menu(
+    window: WebviewWindow,
+    kind: &str,
+    target: Option<String>,
+    path: Option<String>,
+) -> Result<(), String> {
     let menu = match (kind, target) {
-        ("folder", Some(path)) => PRESETS
-            .iter()
-            .fold(MenuBuilder::new(&window), |builder, (id, label)| {
-                builder.text(format!("folder-{id}:{path}"), *label)
-            }),
-        (kind @ ("workspace" | "tab"), Some(key)) => {
-            MenuBuilder::new(&window).text(format!("close-{kind}:{key}"), "閉じる")
+        ("folder", Some(path)) => with_path_items(
+            PRESETS
+                .iter()
+                .fold(MenuBuilder::new(&window), |builder, (id, label)| {
+                    builder.text(format!("folder-{id}:{path}"), *label)
+                })
+                .separator(),
+            &path,
+        ),
+        ("workspace", Some(key)) => {
+            let builder = match &path {
+                Some(path) => with_path_items(MenuBuilder::new(&window), path).separator(),
+                None => MenuBuilder::new(&window),
+            };
+            builder.text(format!("close-workspace:{key}"), "閉じる")
         }
+        ("tab", Some(key)) => MenuBuilder::new(&window).text(format!("close-tab:{key}"), "閉じる"),
         ("app", _) => MenuBuilder::new(&window)
             .text("terminal-appearance", "cmdの表示設定")
             .separator()
@@ -261,6 +304,10 @@ fn menu_event(app: &AppHandle, event: MenuEvent) {
     if let Some((kind, value)) = id.split_once(':') {
         if matches!(kind, "close-workspace" | "close-tab") {
             let _ = app.emit(kind, value);
+        } else if kind == "copy-path" {
+            let _ = set_clipboard_text(value.into());
+        } else if kind == "open-explorer" {
+            open_in_explorer(value);
         } else if let Some((preset, _)) = PRESETS
             .iter()
             .find(|(preset, _)| kind.strip_prefix("folder-") == Some(*preset))
