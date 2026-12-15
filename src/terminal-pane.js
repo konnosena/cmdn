@@ -354,7 +354,7 @@ export class TerminalPane {
   }
 
   pasteClipboard() {
-    // Key repeat would otherwise save one image per repeated key press.
+    // Finish one paste before starting another, so key repeat cannot pile up image saves.
     if (!this.running || this.pasting) return;
     this.pasting = true;
     void window.cmdn.pasteClipboard().then(content => {
