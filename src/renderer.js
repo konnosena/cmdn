@@ -653,20 +653,22 @@ function handleShortcut(event) {
   const tab = current.activeTab;
   const tabs = current.tabs;
   const ctrl = event.ctrlKey && !event.altKey && !event.metaKey;
+  // Prefer the physical key, but synthesized input may have no code.
+  const key = /^(Key|Digit)/.test(event.code) ? event.code.replace(/^(Key|Digit)/, '') : event.key.toUpperCase();
   let action;
-  if (ctrl && event.shiftKey && ['KeyT', 'KeyW', 'KeyD', 'KeyE'].includes(event.code)) {
+  if (ctrl && event.shiftKey && ['T', 'W', 'D', 'E'].includes(key)) {
     const command = {
-      KeyT: () => openTab(current, 'single', tab?.activePane?.shell),
-      KeyW: () => tab && closePaneOrTab(tab),
-      KeyD: () => tab && addPane(tab, 'right'),
-      KeyE: () => tab && addPane(tab, 'bottom'),
-    }[event.code];
+      T: () => openTab(current, 'single', tab?.activePane?.shell),
+      W: () => tab && closePaneOrTab(tab),
+      D: () => tab && addPane(tab, 'right'),
+      E: () => tab && addPane(tab, 'bottom'),
+    }[key];
     action = event.repeat ? () => {} : command;
   } else if (ctrl && event.key === 'Tab' && tab) {
     const index = tabs.indexOf(tab) + (event.shiftKey ? -1 : 1);
     action = () => activateTab(tabs[(index + tabs.length) % tabs.length]);
-  } else if (ctrl && !event.shiftKey && /^Digit[1-9]$/.test(event.code) && tab) {
-    const number = Number(event.code.slice(5));
+  } else if (ctrl && !event.shiftKey && /^[1-9]$/.test(key) && tab) {
+    const number = Number(key);
     action = () => {
       const next = number === 9 ? tabs.at(-1) : tabs[number - 1];
       if (next) activateTab(next);
