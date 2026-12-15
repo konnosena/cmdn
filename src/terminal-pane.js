@@ -58,6 +58,7 @@ export class TerminalPane {
     this.onUpdate = onUpdate;
     this.onActivity = onActivity;
     this.running = false;
+    this.pasting = false;
     this.activity = '';
     this.hasProgramStatus = false;
     this.hasClaudeTitle = false;
@@ -326,7 +327,8 @@ export class TerminalPane {
       this.openSearch();
     } else if (key === 'c' && (event.shiftKey || this.terminal.hasSelection())) {
       if (this.terminal.hasSelection()) window.cmdn.writeClipboard(this.terminal.getSelection());
-    } else if (key === 'v' && event.shiftKey) {
+    } else if (key === 'v' && !event.isComposing) {
+      // Ctrl+V pastes like Ctrl+Shift+V instead of sending ^V to the shell.
       this.pasteClipboard();
     } else {
       return true;
@@ -352,10 +354,18 @@ export class TerminalPane {
   }
 
   pasteClipboard() {
-    if (!this.running) return;
-    void window.cmdn.readClipboard().then(text => {
-      if (this.running && text) this.terminal.paste(text);
-    }).catch(console.error);
+    // Key repeat would otherwise save one image per repeated key press.
+    if (!this.running || this.pasting) return;
+    this.pasting = true;
+    void window.cmdn.pasteClipboard().then(content => {
+      if (!this.running) return;
+      // Files and images are pasted as paths, which programs like Claude Code read as attachments.
+      const paths = content.kind === 'files' ? content.paths : content.kind === 'image' ? [content.path] : [];
+      if (content.kind === 'text' && content.text) this.terminal.paste(content.text);
+      else if (paths.length) this.terminal.paste(formatDroppedPaths(paths, this.shell));
+    }).catch(console.error).finally(() => {
+      this.pasting = false;
+    });
   }
 
   fit() {

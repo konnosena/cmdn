@@ -147,7 +147,7 @@ window.cmdn = {
   },
   onTerminalData: callback => { onTerminalData = callback; },
   onTerminalExit: callback => { onTerminalExit = callback; },
-  readClipboard: () => call('read_clipboard'),
+  pasteClipboard: () => call('paste_clipboard'),
   writeClipboard: text => send('write_clipboard', { text }),
   openUrl: url => send('open_url', { url }),
   onFileDrag: ({ over, drop, leave }) => {

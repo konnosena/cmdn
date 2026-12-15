@@ -508,6 +508,7 @@ name = "cmdn"
 version = "1.0.4"
 dependencies = [
  "arboard",
+ "png",
  "portable-pty",
  "serde",
  "serde_json",
