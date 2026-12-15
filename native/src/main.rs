@@ -335,6 +335,9 @@ fn quit_message(activity: Option<Activity>) -> Option<String> {
                 ));
             }
             if wsl > 0 {
+                if !message.is_empty() {
+                    message.push('\n');
+                }
                 message.push_str(&format!(
                     "WSL の端末が {wsl} 個開いています。WSL 内で実行中の処理は終了します。"
                 ));
