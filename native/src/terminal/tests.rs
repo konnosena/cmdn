@@ -78,6 +78,7 @@ setInterval(() => {}, 100);
         started.recv_timeout(Duration::from_secs(8)).unwrap();
     }
 
+    assert_eq!(terminals.activity(), Some(Activity { running: 2, wsl: 0 }));
     assert!(terminals.begin_shutdown());
     assert!(!terminals.begin_shutdown());
     let remaining = terminals.interrupt_and_wait();
@@ -152,6 +153,8 @@ fn idle_shells_do_not_count_as_running_programs() {
     // Let each shell finish loading its profile.
     thread::sleep(Duration::from_secs(6));
 
+    let wsl = usize::from(wsl_available(&system));
+    assert_eq!(terminals.activity(), Some(Activity { running: 0, wsl }));
     assert!(terminals.begin_shutdown());
     let started = Instant::now();
     assert_eq!(terminals.interrupt_and_wait(), Some(0));
