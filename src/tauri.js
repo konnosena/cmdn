@@ -123,7 +123,9 @@ window.cmdn = {
   showTabMenu: target => send('show_menu', { kind: 'tab', target }),
   showNewTabMenu: () => send('show_menu', { kind: 'new-tab' }),
   tabNameLength,
-  onOpenFolder: callback => subscribe('open-folder', ({ directory, preset, shell }) => callback(directory, preset, shell)),
+  onOpenFolder: callback => subscribe('open-folder', ({ directory, preset, shell }) => {
+    callback(directory, preset, shells.includes(shell) ? shell : undefined);
+  }),
   onCloseWorkspace: callback => subscribe('close-workspace', callback),
   onCloseTab: callback => subscribe('close-tab', callback),
   onRenameTab: callback => subscribe('rename-tab', callback),

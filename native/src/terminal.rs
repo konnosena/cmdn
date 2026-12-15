@@ -194,6 +194,7 @@ impl Terminals {
 
         let (input, commands) = mpsc::channel();
         let pid = child.process_id().ok_or("Missing shell process ID")?;
+        let mut startup = (shell == Shell::Wsl).then(|| input.clone());
         let session = Session {
             id: pid,
             shell,
@@ -217,12 +218,20 @@ impl Terminals {
         let data = output.clone();
         let drain = thread::spawn(move || {
             let mut buffer = [0; 8193];
+            let mut chunks = 0;
             while let Ok(length) = reader.read(&mut buffer[1..]) {
                 if length == 0 {
                     break;
                 }
+                let mut message = buffer[..length + 1].to_vec();
+                if let Some(input) = &startup {
+                    chunks += 1;
+                    if answer_startup_queries(&mut message, input) || chunks >= 4 {
+                        startup = None;
+                    }
+                }
                 // Keep draining on disconnect so ConPTY can shut down without a blocked write.
-                let _ = data.send(InvokeResponseBody::Raw(buffer[..length + 1].to_vec()));
+                let _ = data.send(InvokeResponseBody::Raw(message));
             }
         });
         thread::spawn(move || {
@@ -353,6 +362,23 @@ fn cmd(system: &Path, directory: &Path) -> CommandBuilder {
         command.cwd(directory);
     }
     command
+}
+
+/// Answers ConPTY's startup queries for a fresh terminal. wsl.exe reads VT
+/// input, so a reply that arrives after it starts reaches the shell as text.
+fn answer_startup_queries(message: &mut Vec<u8>, input: &mpsc::Sender<Input>) -> bool {
+    let mut answered = false;
+    for (query, reply) in [("\x1b[6n", "\x1b[1;1R"), ("\x1b[c", "\x1b[?1;2c")] {
+        if let Some(index) = message
+            .windows(query.len())
+            .position(|chunk| chunk == query.as_bytes())
+        {
+            message.drain(index..index + query.len());
+            let _ = input.send(Input::Write(reply.into()));
+            answered |= query == "\x1b[6n";
+        }
+    }
+    answered
 }
 
 fn size(cols: u16, rows: u16) -> PtySize {
