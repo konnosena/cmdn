@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod appearance;
+mod clipboard;
 mod folders;
 mod terminal;
 mod update;
@@ -152,13 +153,6 @@ fn save_workspaces(
         *latest = revision;
     }
     Ok(())
-}
-
-#[tauri::command]
-fn read_clipboard() -> String {
-    arboard::Clipboard::new()
-        .and_then(|mut clipboard| clipboard.get_text())
-        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -543,7 +537,7 @@ fn main() {
             terminal_write,
             terminal_resize,
             terminal_close,
-            read_clipboard,
+            clipboard::paste_clipboard,
             write_clipboard,
             open_url,
             window_action,
