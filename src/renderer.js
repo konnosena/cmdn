@@ -86,7 +86,9 @@ function updateStatus() {
   const pane = tab?.activePane;
   const size = pane?.terminal;
   const amount = tab?.panes.size;
-  get('terminal-status').textContent = size ? `${amount} 個の cmd　·　${size.cols} × ${size.rows}` : '';
+  const labels = new Set([...tab?.panes ?? []].map(pane => pane.label));
+  const label = labels.size === 1 ? [...labels][0] : '端末';
+  get('terminal-status').textContent = size ? `${amount} 個の ${label}　·　${size.cols} × ${size.rows}` : '';
   closePaneButton.hidden = !(amount > 1);
 }
 
@@ -152,9 +154,15 @@ function renderTabs(workspace) {
     select.setAttribute('role', 'tab');
     select.setAttribute('aria-selected', String(active));
     select.setAttribute('aria-controls', tab.layoutElement.id);
-    select.append(`タブ ${tab.number}`, activityIndicator());
+    const label = document.createElement('span');
+    label.className = 'cmd-tab-label';
+    label.textContent = tab.name || `タブ ${tab.number}`;
+    if (tab.name) select.title = tab.name;
+    select.append(label, activityIndicator());
     showActivity(select, [...tab.panes]);
-    select.addEventListener('click', () => activateTab(tab));
+    // Keep the current tab's button so that a double click reaches it.
+    select.addEventListener('click', () => active ? tab.activePane?.focus() : activateTab(tab));
+    select.addEventListener('dblclick', () => renameTab(tab));
     select.addEventListener('contextmenu', event => {
       event.preventDefault();
       api.showTabMenu(tab.layoutElement.id);
@@ -162,6 +170,46 @@ function renderTabs(workspace) {
     tabList.append(select);
   }
   tabList.querySelector('[aria-selected=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+
+function renameTab(tab) {
+  if (tab.workspace !== current) return;
+  if (current.activeTab !== tab) activateTab(tab, false);
+  const button = get(`${tab.layoutElement.id}-tab`);
+  if (!button || button.hidden) return;
+  const input = document.createElement('input');
+  input.className = 'cmd-tab-name';
+  input.value = tab.name || '';
+  input.placeholder = `タブ ${tab.number}`;
+  input.maxLength = api.tabNameLength;
+  input.autocomplete = 'off';
+  input.spellcheck = false;
+  input.setAttribute('aria-label', 'タブ名');
+  let finished = false;
+  const finish = (commit, focus) => {
+    if (finished) return;
+    finished = true;
+    if (commit) {
+      tab.name = Array.from(input.value.trim()).slice(0, api.tabNameLength).join('');
+      button.querySelector('.cmd-tab-label').textContent = tab.name || `タブ ${tab.number}`;
+      if (tab.name) button.title = tab.name;
+      else button.removeAttribute('title');
+      saveWorkspaceLayout();
+    }
+    button.hidden = false;
+    input.remove();
+    if (focus && current?.activeTab === tab) tab.activePane?.focus();
+  };
+  input.addEventListener('keydown', event => {
+    if (event.isComposing || (event.key !== 'Enter' && event.key !== 'Escape')) return;
+    event.preventDefault();
+    finish(event.key === 'Enter', true);
+  });
+  input.addEventListener('blur', () => finish(true, false));
+  button.hidden = true;
+  button.after(input);
+  input.focus();
+  input.select();
 }
 
 function activateTab(tab, focus = true) {
@@ -286,7 +334,7 @@ function moveWorkspaceBefore(workspace, before) {
 }
 
 function serializeLayout(node) {
-  if (node instanceof TerminalPane) return node.number;
+  if (node instanceof TerminalPane) return node.shell === 'cmd' ? node.number : { pane: node.number, shell: node.shell };
   return {
     direction: node.direction,
     ratio: node.ratio,
@@ -302,6 +350,7 @@ function saveWorkspaceLayout() {
     activeTab: workspace.activeTab?.number,
     tabs: workspace.tabs.map(tab => ({
       number: tab.number,
+      name: tab.name || undefined,
       activePane: tab.activePane?.number,
       layout: serializeLayout(tab.root),
     })),
@@ -357,7 +406,7 @@ function enqueueFolder(directory, options = {}) {
     if (existing) {
       if (!options.bulk) {
         activate(existing);
-        if (options.preset) openTab(existing, options.preset);
+        if (options.preset) openTab(existing, options.preset, options.shell);
       }
       return;
     }
@@ -367,7 +416,7 @@ function enqueueFolder(directory, options = {}) {
     mountWorkspaceRow(workspace);
     if (options.saved?.tabs.length) restoreTabs(workspace, options.saved);
     activate(workspace, false, !options.bulk);
-    if (!workspace.activeTab) openTab(workspace, options.preset || 'single');
+    if (!workspace.activeTab) openTab(workspace, options.preset || 'single', options.shell);
     return true;
   }).catch(error => {
     console.error(error);
@@ -472,12 +521,12 @@ function redrawLayout(tab) {
   updateStatus();
 }
 
-function createPane(tab, number = tab.nextPane) {
+function createPane(tab, number = tab.nextPane, shell = 'cmd') {
   tab.nextPane = Math.max(tab.nextPane, number + 1);
   const pane = new TerminalPane(tab.workspace, number,
     () => setActivePane(tab, pane),
     updateStatus, () => updateActivity(tab),
-    resolveTerminalAppearance(windowsAppearance, appearancePreferences));
+    resolveTerminalAppearance(windowsAppearance, appearancePreferences), shell);
   terminals.set(pane.id, pane);
   tab.panes.add(pane);
   return pane;
@@ -503,12 +552,14 @@ function createTab(workspace, number = workspace.nextTab) {
 
 function restoreLayout(tab, node) {
   if (typeof node === 'number') return createPane(tab, node);
+  if (typeof node.pane === 'number') return createPane(tab, node.pane, node.shell);
   return splitLayout(node.direction, restoreLayout(tab, node.first), restoreLayout(tab, node.second), node.ratio);
 }
 
 function restoreTabs(workspace, saved) {
   for (const entry of saved.tabs) {
     const tab = createTab(workspace, entry.number);
+    tab.name = entry.name;
     tab.root = restoreLayout(tab, entry.layout);
     redrawLayout(tab);
     setActivePane(tab, [...tab.panes].find(pane => pane.number === entry.activePane) || tab.panes.values().next().value);
@@ -517,10 +568,10 @@ function restoreTabs(workspace, saved) {
   setTabCount(workspace);
 }
 
-function openTab(workspace, preset) {
+function openTab(workspace, preset, shell = 'cmd') {
   const tab = createTab(workspace);
   const count = { single: 1, right: 2, bottom: 2, grid: 4 }[preset];
-  const [first, second, third, fourth] = Array.from({ length: count }, () => createPane(tab));
+  const [first, second, third, fourth] = Array.from({ length: count }, () => createPane(tab, undefined, shell));
   switch (preset) {
     case 'single':
       tab.root = first;
@@ -540,8 +591,8 @@ function openTab(workspace, preset) {
 }
 
 function addPane(tab, direction) {
-  const pane = createPane(tab);
   const active = tab.activePane;
+  const pane = createPane(tab, undefined, active?.shell);
   tab.root = updateLayout(tab.root, active, splitLayout(direction, active, pane));
   redrawLayout(tab);
   setActivePane(tab, pane);
@@ -563,6 +614,71 @@ function closeActivePane(tab) {
   redrawLayout(tab);
   setActivePane(tab, [...tab.panes].at(-1));
   tab.activePane.focus();
+}
+
+function closePaneOrTab(tab) {
+  if (tab.panes.size > 1) closeActivePane(tab);
+  else closeTab(tab);
+}
+
+function paneInDirection(tab, key) {
+  const from = tab.activePane.element.getBoundingClientRect();
+  const across = key === 'ArrowLeft' || key === 'ArrowRight';
+  let best;
+  for (const pane of tab.panes) {
+    if (pane === tab.activePane) continue;
+    const to = pane.element.getBoundingClientRect();
+    const gap = {
+      ArrowLeft: from.left - to.right,
+      ArrowRight: to.left - from.right,
+      ArrowUp: from.top - to.bottom,
+      ArrowDown: to.top - from.bottom,
+    }[key];
+    const overlap = across
+      ? Math.min(from.bottom, to.bottom) - Math.max(from.top, to.top)
+      : Math.min(from.right, to.right) - Math.max(from.left, to.left);
+    if (gap < -1 || overlap <= 0) continue;
+    if (!best || gap < best.gap - 1 || (gap <= best.gap + 1 && overlap > best.overlap)) best = { pane, gap, overlap };
+  }
+  return best?.pane;
+}
+
+function handleShortcut(event) {
+  if (event.isComposing || !current || document.querySelector('dialog[open]')) return;
+  const { target } = event;
+  if (target instanceof Element && !target.classList.contains('xterm-helper-textarea')
+    && target.matches('input, textarea, select, [contenteditable]:not([contenteditable=false])')) return;
+  if (terminalArea.closest('.app-columns').inert) return;
+
+  const tab = current.activeTab;
+  const tabs = current.tabs;
+  const ctrl = event.ctrlKey && !event.altKey && !event.metaKey;
+  let action;
+  if (ctrl && event.shiftKey && ['KeyT', 'KeyW', 'KeyD', 'KeyE'].includes(event.code)) {
+    const command = {
+      KeyT: () => openTab(current, 'single', tab?.activePane?.shell),
+      KeyW: () => tab && closePaneOrTab(tab),
+      KeyD: () => tab && addPane(tab, 'right'),
+      KeyE: () => tab && addPane(tab, 'bottom'),
+    }[event.code];
+    action = event.repeat ? () => {} : command;
+  } else if (ctrl && event.key === 'Tab' && tab) {
+    const index = tabs.indexOf(tab) + (event.shiftKey ? -1 : 1);
+    action = () => activateTab(tabs[(index + tabs.length) % tabs.length]);
+  } else if (ctrl && !event.shiftKey && /^Digit[1-9]$/.test(event.code) && tab) {
+    const number = Number(event.code.slice(5));
+    action = () => {
+      const next = number === 9 ? tabs.at(-1) : tabs[number - 1];
+      if (next) activateTab(next);
+    };
+  } else if (event.altKey && !event.ctrlKey && !event.shiftKey && !event.metaKey
+    && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key) && tab?.panes.size > 1) {
+    action = () => paneInDirection(tab, event.key)?.focus();
+  }
+  if (!action) return;
+  event.preventDefault();
+  event.stopPropagation();
+  action();
 }
 
 function setTabCount(workspace) {
@@ -620,7 +736,12 @@ async function refreshTree() {
   }
 }
 
-api.onOpenFolder((directory, preset) => void initialized.then(() => enqueueFolder(directory, { preset })));
+api.onOpenFolder((directory, preset, shell) => void initialized.then(() => enqueueFolder(directory, { preset, shell })));
+api.onNewTab(shell => void initialized.then(() => current && openTab(current, 'single', shell)));
+api.onRenameTab(id => {
+  const tab = current?.tabs.find(tab => tab.layoutElement.id === id);
+  if (tab) renameTab(tab);
+});
 api.onImportFolders(() => void initialized.then(importCmdFolders));
 api.onRefreshFolders(refreshTree);
 api.onTerminalAppearance(() => void initialized.then(openTerminalAppearance));
@@ -675,6 +796,11 @@ get('split-right').addEventListener('click', () => addPane(current.activeTab, 'r
 get('split-bottom').addEventListener('click', () => addPane(current.activeTab, 'bottom'));
 closePaneButton.addEventListener('click', () => closeActivePane(current?.activeTab));
 get('add-cmd-tab').addEventListener('click', () => openTab(current, 'single'));
+get('add-cmd-tab').addEventListener('contextmenu', event => {
+  event.preventDefault();
+  if (current) api.showNewTabMenu();
+});
+window.addEventListener('keydown', handleShortcut, true);
 workspaceList.addEventListener('pointermove', event => {
   if (workspaceDrag?.pointerId !== event.pointerId) return;
   if (!workspaceDrag.active) {

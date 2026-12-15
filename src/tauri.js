@@ -6,6 +6,8 @@ const subscriptions = [];
 let onTerminalData;
 let onTerminalExit;
 let revision = 0;
+const shells = ['cmd', 'powershell', 'wsl'];
+const tabNameLength = 40;
 
 async function call(command, args) {
   try {
@@ -24,9 +26,11 @@ function subscribe(name, callback) {
 }
 
 function savedLayout(value, panes) {
-  if (Number.isSafeInteger(value) && value > 0 && !panes.has(value)) {
-    panes.add(value);
-    return value;
+  // A bare number is a cmd pane; other shells are stored as { pane, shell }.
+  const pane = Number.isSafeInteger(value) ? value : value?.pane;
+  if (Number.isSafeInteger(pane) && pane > 0 && !panes.has(pane)) {
+    panes.add(pane);
+    return shells.includes(value?.shell) && value.shell !== 'cmd' ? { pane, shell: value.shell } : pane;
   }
   if (value?.direction !== 'right' && value?.direction !== 'bottom') return null;
   const first = savedLayout(value.first, panes);
@@ -45,7 +49,8 @@ function savedTabs(value) {
     const layout = savedLayout(tab.layout, panes);
     if (!layout) continue;
     numbers.add(tab.number);
-    tabs.push({ number: tab.number, layout, activePane: panes.has(tab.activePane) ? tab.activePane : null });
+    const name = typeof tab.name === 'string' ? Array.from(tab.name.trim()).slice(0, tabNameLength).join('') : '';
+    tabs.push({ number: tab.number, name, layout, activePane: panes.has(tab.activePane) ? tab.activePane : null });
   }
   return tabs;
 }
@@ -67,7 +72,7 @@ function readWorkspace(value) {
   };
 }
 
-function createTerminal(id, directory, cols, rows) {
+function createTerminal(id, directory, cols, rows, shell) {
   const session = {};
   const decoder = new TextDecoder();
   const output = new Channel(buffer => {
@@ -82,7 +87,7 @@ function createTerminal(id, directory, cols, rows) {
       onTerminalExit(id, new DataView(bytes.buffer).getUint32(1, true));
     }
   });
-  session.ready = call('terminal_create', { id, directory, cols, rows, output }).catch(error => {
+  session.ready = call('terminal_create', { id, directory, shell, cols, rows, output }).catch(error => {
     if (sessions.get(id) === session) sessions.delete(id);
     throw error;
   });
@@ -116,9 +121,15 @@ window.cmdn = {
   showFolderMenu: directory => send('show_menu', { kind: 'folder', target: directory }),
   showWorkspaceMenu: (target, path) => send('show_menu', { kind: 'workspace', target, path }),
   showTabMenu: target => send('show_menu', { kind: 'tab', target }),
-  onOpenFolder: callback => subscribe('open-folder', ({ directory, preset }) => callback(directory, preset)),
+  showNewTabMenu: () => send('show_menu', { kind: 'new-tab' }),
+  tabNameLength,
+  onOpenFolder: callback => subscribe('open-folder', ({ directory, preset, shell }) => callback(directory, preset, shell)),
   onCloseWorkspace: callback => subscribe('close-workspace', callback),
   onCloseTab: callback => subscribe('close-tab', callback),
+  onRenameTab: callback => subscribe('rename-tab', callback),
+  onNewTab: callback => subscribe('new-tab', shell => {
+    if (shells.includes(shell)) callback(shell);
+  }),
   onImportFolders: callback => subscribe('import-folders', callback),
   onRefreshFolders: callback => subscribe('refresh-folders', callback),
   onTerminalAppearance: callback => subscribe('terminal-appearance', callback),

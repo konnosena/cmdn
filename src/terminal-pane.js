@@ -1,6 +1,8 @@
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 
+export const shellLabels = { cmd: 'cmd', powershell: 'PowerShell', wsl: 'WSL' };
+
 const compositionSegments = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 
 const defaultTheme = {
@@ -12,9 +14,11 @@ const defaultTheme = {
 };
 
 export class TerminalPane {
-  constructor(workspace, number, onFocus, onUpdate, onActivity, appearance = {}) {
+  constructor(workspace, number, onFocus, onUpdate, onActivity, appearance = {}, shell = 'cmd') {
     this.workspace = workspace;
     this.number = number;
+    this.shell = shell;
+    this.label = shellLabels[shell];
     this.id = crypto.randomUUID();
     this.onUpdate = onUpdate;
     this.onActivity = onActivity;
@@ -25,7 +29,7 @@ export class TerminalPane {
     this.disposed = false;
     this.element = document.createElement('section');
     this.element.className = 'terminal-pane';
-    this.element.setAttribute('aria-label', `cmd ${number}`);
+    this.element.setAttribute('aria-label', `${this.label} ${number}`);
 
     this.exitActions = document.createElement('div');
     this.exitActions.className = 'pane-exit';
@@ -36,7 +40,7 @@ export class TerminalPane {
     const restart = document.createElement('button');
     restart.className = 'toolbar-button';
     restart.type = 'button';
-    restart.textContent = 'cmdを再起動';
+    restart.textContent = `${this.label}を再起動`;
     restart.addEventListener('click', () => {
       void this.start();
       this.focus();
@@ -88,7 +92,7 @@ export class TerminalPane {
 
   mount() {
     this.terminal.open(this.host);
-    this.terminal.textarea?.setAttribute('aria-label', `cmd ${this.number}の入力`);
+    this.terminal.textarea?.setAttribute('aria-label', `${this.label} ${this.number}の入力`);
     this.terminal.textarea?.addEventListener('compositionupdate', event => {
       this.alignComposition(event.data);
     });
@@ -252,7 +256,7 @@ export class TerminalPane {
     this.running = true;
     this.status.textContent = '';
     try {
-      await window.cmdn.createTerminal(this.id, this.workspace.path, this.terminal.cols, this.terminal.rows);
+      await window.cmdn.createTerminal(this.id, this.workspace.path, this.terminal.cols, this.terminal.rows, this.shell);
     } catch (error) {
       if (this.disposed) return;
       this.stop('起動できませんでした');

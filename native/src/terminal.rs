@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    env, fs,
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
@@ -8,6 +9,7 @@ use std::{
 };
 
 use portable_pty::{ChildKiller, CommandBuilder, PtySize, native_pty_system};
+use serde::{Deserialize, Serialize};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tauri::{
     State,
@@ -25,8 +27,19 @@ pub use interrupt::run_helper as run_interrupt_helper;
 const SHUTDOWN_POLL: Duration = Duration::from_millis(250);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const CONSOLE_CLOSE_GRACE: Duration = Duration::from_secs(3);
+const POWERSHELL_PROMPT: &str = "$global:__cmdnPrompt = $function:prompt; \
+    function global:prompt { ('{0}]133;A{1}' -f [char]27, [char]7) + (& $global:__cmdnPrompt) }";
 // Send the key-down and key-up events in ConPTY's Win32 input mode.
 const CTRL_C: &str = "\x1b[67;46;3;1;8;1_\x1b[67;46;3;0;8;1_";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Shell {
+    #[default]
+    Cmd,
+    Powershell,
+    Wsl,
+}
 
 enum Input {
     Write(String),
@@ -37,6 +50,7 @@ enum Input {
 #[derive(Clone)]
 struct Session {
     id: u32,
+    shell: Shell,
     input: mpsc::Sender<Input>,
     killer: Arc<Mutex<Box<dyn ChildKiller + Send + Sync>>>,
 }
@@ -92,9 +106,12 @@ impl Terminals {
                 });
             }
         });
+        // wsl.exe keeps its own wsl.exe child alive, and Linux programs are not
+        // Windows processes, so WSL terminals cannot report running programs.
         let shells: HashSet<_> = {
             sessions
                 .iter()
+                .filter(|session| session.shell != Shell::Wsl)
                 .map(|session| Pid::from_u32(session.id))
                 .collect()
         };
@@ -160,6 +177,7 @@ impl Terminals {
         id: String,
         directory: PathBuf,
         system: PathBuf,
+        shell: Shell,
         size: PtySize,
         output: Channel,
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -169,13 +187,16 @@ impl Terminals {
         let pair = native_pty_system().openpty(size)?;
         let mut reader = pair.master.try_clone_reader()?;
         let mut writer = pair.master.take_writer()?;
-        let mut child = pair.slave.spawn_command(cmd(&system, &directory))?;
+        let mut child = pair
+            .slave
+            .spawn_command(shell_command(shell, &system, &directory)?)?;
         drop(pair.slave);
 
         let (input, commands) = mpsc::channel();
-        let pid = child.process_id().ok_or("Missing cmd process ID")?;
+        let pid = child.process_id().ok_or("Missing shell process ID")?;
         let session = Session {
             id: pid,
+            shell,
             input,
             killer: Arc::new(Mutex::new(child.clone_killer())),
         };
@@ -249,6 +270,73 @@ impl Terminals {
     }
 }
 
+pub fn wsl_available(system: &Path) -> bool {
+    system.join("wsl.exe").is_file()
+}
+
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    env::split_paths(&env::var_os("PATH")?)
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join(name))
+        // Store installs are app execution aliases, which only resolve when launched.
+        .find(|path| fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.is_dir()))
+}
+
+/// Maps `\\wsl$\<distro>\<path>` and `\\wsl.localhost\<distro>\<path>` to the distro and its Linux path.
+fn wsl_location(directory: &str) -> Option<(&str, String)> {
+    let rest = directory.strip_prefix(r"\\")?;
+    let (host, rest) = rest.split_once('\\')?;
+    if !host.eq_ignore_ascii_case("wsl$") && !host.eq_ignore_ascii_case("wsl.localhost") {
+        return None;
+    }
+    let (distro, path) = rest.split_once('\\').unwrap_or((rest, ""));
+    let path = path.trim_end_matches('\\').replace('\\', "/");
+    (!distro.is_empty()).then(|| (distro, format!("/{path}")))
+}
+
+fn shell_command(
+    shell: Shell,
+    system: &Path,
+    directory: &Path,
+) -> Result<CommandBuilder, Box<dyn std::error::Error>> {
+    let unc = directory.to_string_lossy().starts_with(r"\\");
+    let mut command = match shell {
+        Shell::Cmd => return Ok(cmd(system, directory)),
+        Shell::Powershell => {
+            let program = find_on_path("pwsh.exe")
+                .unwrap_or_else(|| system.join(r"WindowsPowerShell\v1.0\powershell.exe"));
+            let mut command = CommandBuilder::new(program);
+            // PowerShell keeps its title at the prompt, so mark each prompt as
+            // cmd does with its title. This wraps the profile's prompt.
+            command.args(["-NoLogo", "-NoExit", "-Command", POWERSHELL_PROMPT]);
+            // PowerShell accepts a UNC working directory.
+            command.cwd(directory);
+            command
+        }
+        Shell::Wsl => {
+            if !wsl_available(system) {
+                return Err("WSLが見つかりません".into());
+            }
+            let mut command = CommandBuilder::new(system.join("wsl.exe"));
+            command.cwd(system);
+            let path = directory.to_string_lossy();
+            if let Some((distro, path)) = wsl_location(&path) {
+                command.args(["-d", distro, "--cd", &path]);
+            } else if unc {
+                // Other network folders have no Linux path.
+                command.args(["--cd", "~"]);
+            } else {
+                command.arg("--cd");
+                command.arg(directory);
+            }
+            command
+        }
+    };
+    command.env("TERM", "xterm-256color");
+    command.env("COLORTERM", "truecolor");
+    Ok(command)
+}
+
 fn cmd(system: &Path, directory: &Path) -> CommandBuilder {
     let mut command = CommandBuilder::new(system.join("cmd.exe"));
     command.env("TERM", "xterm-256color");
@@ -281,6 +369,7 @@ pub async fn terminal_create(
     state: State<'_, Workspace>,
     id: String,
     directory: PathBuf,
+    shell: Option<Shell>,
     cols: u16,
     rows: u16,
     output: Channel,
@@ -289,7 +378,14 @@ pub async fn terminal_create(
     let system = state.system.clone();
     tauri::async_runtime::spawn_blocking(move || {
         terminals
-            .start(id, directory, system, size(cols, rows), output)
+            .start(
+                id,
+                directory,
+                system,
+                shell.unwrap_or_default(),
+                size(cols, rows),
+                output,
+            )
             .map_err(|error| error.to_string())
     })
     .await

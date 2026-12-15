@@ -56,6 +56,7 @@ struct InitialState {
 struct OpenFolder {
     directory: String,
     preset: Option<&'static str>,
+    shell: Option<Shell>,
 }
 
 fn launch_request(launch: &mut Launch, app: Option<&AppHandle>, args: &[String], cwd: String) {
@@ -78,6 +79,7 @@ fn launch_request(launch: &mut Launch, app: Option<&AppHandle>, args: &[String],
                 OpenFolder {
                     directory,
                     preset: None,
+                    shell: None,
                 },
             );
         } else {
@@ -182,6 +184,21 @@ const PRESETS: [(&str, &str); 4] = [
     ("grid", "cmdを4分割で開く（縦横）"),
 ];
 
+const SHELLS: [(&str, Shell, &str); 3] = [
+    ("cmd", Shell::Cmd, "cmd"),
+    ("powershell", Shell::Powershell, "PowerShell"),
+    ("wsl", Shell::Wsl, "WSL"),
+];
+
+fn shells(
+    system: &std::path::Path,
+) -> impl Iterator<Item = &'static (&'static str, Shell, &'static str)> {
+    let wsl = wsl_available(system);
+    SHELLS
+        .iter()
+        .filter(move |(_, shell, _)| *shell != Shell::Wsl || wsl)
+}
+
 fn with_path_items<'a>(
     builder: MenuBuilder<'a, Wry, WebviewWindow>,
     path: &str,
@@ -194,20 +211,33 @@ fn with_path_items<'a>(
 #[tauri::command]
 fn show_menu(
     window: WebviewWindow,
+    state: State<'_, Workspace>,
     kind: &str,
     target: Option<String>,
     path: Option<String>,
 ) -> Result<(), String> {
     let menu = match (kind, target) {
-        ("folder", Some(path)) => with_path_items(
-            PRESETS
+        ("folder", Some(path)) => {
+            let builder = PRESETS
                 .iter()
                 .fold(MenuBuilder::new(&window), |builder, (id, label)| {
                     builder.text(format!("folder-{id}:{path}"), *label)
-                })
-                .separator(),
-            &path,
-        ),
+                });
+            let builder = shells(&state.system)
+                .filter(|(_, shell, _)| *shell != Shell::Cmd)
+                .fold(builder, |builder, (id, _, label)| {
+                    builder.text(
+                        format!("folder-shell-{id}:{path}"),
+                        format!("{label}を開く"),
+                    )
+                });
+            with_path_items(builder.separator(), &path)
+        }
+        ("new-tab", _) => {
+            shells(&state.system).fold(MenuBuilder::new(&window), |builder, (id, _, label)| {
+                builder.text(format!("new-tab:{id}"), format!("{label}タブを追加"))
+            })
+        }
         ("workspace", Some(key)) => {
             let builder = match &path {
                 Some(path) => with_path_items(MenuBuilder::new(&window), path).separator(),
@@ -215,7 +245,9 @@ fn show_menu(
             };
             builder.text(format!("close-workspace:{key}"), "閉じる")
         }
-        ("tab", Some(key)) => MenuBuilder::new(&window).text(format!("close-tab:{key}"), "閉じる"),
+        ("tab", Some(key)) => MenuBuilder::new(&window)
+            .text(format!("rename-tab:{key}"), "名前を変更")
+            .text(format!("close-tab:{key}"), "閉じる"),
         ("app", _) => MenuBuilder::new(&window)
             .text("terminal-appearance", "cmdの表示設定")
             .text("check-update", "更新を確認")
@@ -307,7 +339,10 @@ fn finish_quit(app: AppHandle, terminals: Terminals, remaining: Option<usize>) {
 fn menu_event(app: &AppHandle, event: MenuEvent) {
     let id = event.id().as_ref();
     if let Some((kind, value)) = id.split_once(':') {
-        if matches!(kind, "close-workspace" | "close-tab") {
+        if matches!(
+            kind,
+            "close-workspace" | "close-tab" | "rename-tab" | "new-tab"
+        ) {
             let _ = app.emit(kind, value);
         } else if kind == "copy-path" {
             let _ = set_clipboard_text(value.into());
@@ -322,6 +357,19 @@ fn menu_event(app: &AppHandle, event: MenuEvent) {
                 OpenFolder {
                     directory: value.into(),
                     preset: Some(preset),
+                    shell: None,
+                },
+            );
+        } else if let Some((_, shell, _)) = SHELLS
+            .iter()
+            .find(|(id, _, _)| kind.strip_prefix("folder-shell-") == Some(*id))
+        {
+            let _ = app.emit(
+                "open-folder",
+                OpenFolder {
+                    directory: value.into(),
+                    preset: Some("single"),
+                    shell: Some(*shell),
                 },
             );
         }

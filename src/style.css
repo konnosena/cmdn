@@ -142,6 +142,9 @@ svg { width: 17px; height: 17px; display: block; flex: none; }
 .cmd-tab { display: flex; flex: none; align-items: center; justify-content: center; gap: 6px; height: 31px; min-width: 74px; padding: 0 12px; border: 1px solid transparent; border-radius: 7px 7px 0 0; color: var(--secondary); }
 .cmd-tab:hover { background: var(--hover); }
 .cmd-tab.is-current { background: var(--background); border-color: var(--control-border); border-bottom-color: var(--background); color: var(--text); font-weight: 600; }
+.cmd-tab-label { max-width: 16em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cmd-tab-name { flex: none; width: 14em; height: 31px; padding: 0 11px; border: 1px solid var(--highlight); border-radius: 7px 7px 0 0; outline: 0; background: var(--background); color: var(--text); font-weight: 600; }
+.cmd-tab-name::placeholder { color: var(--secondary); }
 #add-cmd-tab { margin-bottom: 3px; }
 .terminal-area { position: relative; flex: 1; min-height: 0; background: var(--background); }
 .workspace-layout { position: absolute; inset: 9px; }

@@ -69,6 +69,7 @@ setInterval(() => {}, 100);
                 mode.into(),
                 directory.path().into(),
                 system.clone(),
+                Shell::Cmd,
                 size(90, 24),
                 output,
             )
@@ -94,6 +95,67 @@ setInterval(() => {}, 100);
     terminals.cancel_shutdown();
     assert!(!terminals.is_shutting_down());
 
+    terminals.close_consoles_and_wait();
+    assert!(terminals.is_empty());
+}
+
+#[test]
+fn maps_wsl_network_paths_to_linux_paths() {
+    assert_eq!(
+        wsl_location(r"\\wsl.localhost\Ubuntu\home\me\"),
+        Some(("Ubuntu", "/home/me".into()))
+    );
+    assert_eq!(wsl_location(r"\\WSL$\Debian"), Some(("Debian", "/".into())));
+    assert_eq!(wsl_location(r"\\server\share\folder"), None);
+    assert_eq!(wsl_location(r"C:\Users"), None);
+}
+
+#[test]
+fn idle_shells_do_not_count_as_running_programs() {
+    let directory = tempfile::tempdir().unwrap();
+    let test = TestTerminals(Terminals::default());
+    let terminals = &test.0;
+    let system = PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32");
+    let mut shells = vec![Shell::Powershell];
+    if wsl_available(&system) {
+        shells.push(Shell::Wsl);
+    }
+    for shell in shells {
+        let id = format!("{shell:?}");
+        let (ready, started) = mpsc::channel();
+        let responder = terminals.clone();
+        let terminal = id.clone();
+        let output = Channel::new(move |message| {
+            if let InvokeResponseBody::Raw(bytes) = message
+                && let Some((&0, data)) = bytes.split_first()
+            {
+                if data.windows(4).any(|chunk| chunk == b"\x1b[6n") {
+                    responder.input(&terminal, Input::Write("\x1b[1;1R".into()));
+                }
+                let _ = ready.send(());
+            }
+            Ok(())
+        });
+        terminals
+            .clone()
+            .start(
+                id,
+                directory.path().into(),
+                system.clone(),
+                shell,
+                size(90, 24),
+                output,
+            )
+            .unwrap();
+        started.recv_timeout(Duration::from_secs(15)).unwrap();
+    }
+    // Let each shell finish loading its profile.
+    thread::sleep(Duration::from_secs(6));
+
+    assert!(terminals.begin_shutdown());
+    let started = Instant::now();
+    assert_eq!(terminals.interrupt_and_wait(), Some(0));
+    assert!(started.elapsed() < SHUTDOWN_GRACE);
     terminals.close_consoles_and_wait();
     assert!(terminals.is_empty());
 }
