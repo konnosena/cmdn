@@ -315,44 +315,52 @@ fn quit(app: &AppHandle) {
         app.exit(0);
         return;
     }
-    if !confirm_quit(
-        app,
-        "cmdnを終了しますか？",
-        "開いている端末に Ctrl+C を送り、実行中の処理を中断します。",
-    ) {
-        terminals.cancel_shutdown();
-        update::cancel();
-        return;
-    }
-
-    let _ = app.emit("shutdown-status", true);
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let remaining = terminals.interrupt_and_wait();
+        let activity = terminals.activity();
         let window_app = app.clone();
-        let _ = app.run_on_main_thread(move || finish_quit(window_app, terminals, remaining));
+        let _ = app.run_on_main_thread(move || finish_quit(window_app, terminals, activity));
     });
 }
 
-fn finish_quit(app: AppHandle, terminals: Terminals, remaining: Option<usize>) {
-    let message = match remaining {
-        Some(0) => None,
-        Some(count) => Some(format!(
-            "{count} 個の端末でプログラムが実行中です。このまま終了すると、実行中の処理を停止します。"
-        )),
-        None => Some("端末の終了状態を確認できませんでした。このまま cmdn を終了しますか？".into()),
-    };
-    if let Some(message) = message
-        && !confirm_quit(&app, "cmdnを終了しますか？", &message)
+fn quit_message(activity: Option<Activity>) -> Option<String> {
+    match activity {
+        None => Some("端末の状態を確認できませんでした。このまま cmdn を終了しますか？".into()),
+        Some(Activity { running: 0, wsl: 0 }) => None,
+        Some(Activity { running, wsl }) => {
+            let mut message = String::new();
+            if running > 0 {
+                message.push_str(&format!(
+                    "{running} 個の端末でプログラムが実行中です。終了すると、実行中の処理を中断します。"
+                ));
+            }
+            if wsl > 0 {
+                message.push_str(&format!(
+                    "WSL の端末が {wsl} 個開いています。WSL 内で実行中の処理は終了します。"
+                ));
+            }
+            Some(message)
+        }
+    }
+}
+
+fn finish_quit(app: AppHandle, terminals: Terminals, activity: Option<Activity>) {
+    let message = quit_message(activity);
+    if let Some(message) = &message
+        && !confirm_quit(&app, "cmdnを終了しますか？", message)
     {
         terminals.cancel_shutdown();
         update::cancel();
-        let _ = app.emit("shutdown-status", false);
         show_window(&app);
         return;
     }
+    let _ = app.emit("shutdown-status", true);
+    let interrupt = activity.is_some_and(|activity| activity.running > 0);
 
     tauri::async_runtime::spawn_blocking(move || {
+        if interrupt {
+            terminals.interrupt_and_wait();
+        }
         terminals.close_consoles_and_wait();
         app.exit(0);
     });

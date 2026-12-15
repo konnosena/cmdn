@@ -68,6 +68,31 @@ struct TerminalState {
     shutting_down: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Activity {
+    pub running: usize,
+    pub wsl: usize,
+}
+
+// wsl.exe keeps its own wsl.exe child alive, and Linux programs are not
+// Windows processes, so WSL terminals cannot report running programs.
+fn non_wsl_shells(sessions: &[Session]) -> HashSet<Pid> {
+    sessions
+        .iter()
+        .filter(|session| session.shell != Shell::Wsl)
+        .map(|session| Pid::from_u32(session.id))
+        .collect()
+}
+
+fn busy_shells(system: &System, shells: &HashSet<Pid>) -> HashSet<Pid> {
+    system
+        .processes()
+        .values()
+        .filter_map(|process| process.parent())
+        .filter(|parent| shells.contains(parent) && system.process(*parent).is_some())
+        .collect()
+}
+
 #[derive(Clone, Default)]
 pub struct Terminals(Arc<Mutex<TerminalState>>);
 
@@ -106,15 +131,7 @@ impl Terminals {
                 });
             }
         });
-        // wsl.exe keeps its own wsl.exe child alive, and Linux programs are not
-        // Windows processes, so WSL terminals cannot report running programs.
-        let shells: HashSet<_> = {
-            sessions
-                .iter()
-                .filter(|session| session.shell != Shell::Wsl)
-                .map(|session| Pid::from_u32(session.id))
-                .collect()
-        };
+        let shells = non_wsl_shells(&sessions);
         let mut system = System::new().ok()?;
         let deadline = Instant::now() + SHUTDOWN_GRACE;
         loop {
@@ -127,16 +144,34 @@ impl Terminals {
             if system.process(Pid::from_u32(std::process::id())).is_none() {
                 return None;
             }
-            let busy: HashSet<_> = system
-                .processes()
-                .values()
-                .filter_map(|process| process.parent())
-                .filter(|parent| shells.contains(parent) && system.process(*parent).is_some())
-                .collect();
+            let busy = busy_shells(&system, &shells);
             if busy.is_empty() || Instant::now() >= deadline {
                 return Some(busy.len());
             }
         }
+    }
+
+    /// Counts terminals running a program, without interrupting anything.
+    pub fn activity(&self) -> Option<Activity> {
+        let sessions: Vec<_> = self.0.lock().unwrap().sessions.values().cloned().collect();
+        let wsl = sessions
+            .iter()
+            .filter(|session| session.shell == Shell::Wsl)
+            .count();
+        let shells = non_wsl_shells(&sessions);
+        let running = if shells.is_empty() {
+            0
+        } else {
+            let mut system = System::new().ok()?;
+            system.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                ProcessRefreshKind::nothing(),
+            );
+            system.process(Pid::from_u32(std::process::id()))?;
+            busy_shells(&system, &shells).len()
+        };
+        Some(Activity { running, wsl })
     }
 
     pub fn close_all(&self) {
