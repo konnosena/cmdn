@@ -109,12 +109,22 @@ fn header_is(headers: &HeaderMap, name: impl header::AsHeaderName, expected: &st
         .is_some_and(|value| value.eq_ignore_ascii_case(expected))
 }
 
+/// Whether a request comes from a page of another site. Browsers send
+/// `Origin` on cross-site requests, which could otherwise trip the shared
+/// login limit or evict challenges from a page the owner happens to visit.
+fn cross_site(headers: &HeaderMap, path: &str, origin: &str) -> bool {
+    path.starts_with("/api/")
+        && headers.contains_key(header::ORIGIN)
+        && !header_is(headers, header::ORIGIN, origin)
+}
+
 /// Only requests that came through this PC's `tailscale serve` from the
-/// PC owner's own Tailscale account get through.
+/// PC owner's own Tailscale account, and not from another site, get through.
 async fn gate(State(app): State<App>, request: Request, next: Next) -> Response {
     let headers = request.headers();
     if !header_is(headers, header::HOST, &app.gate.host)
         || !header_is(headers, "tailscale-user-login", &app.gate.login)
+        || cross_site(headers, request.uri().path(), &app.gate.origin)
     {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -657,4 +667,45 @@ async fn session(remote: Arc<Remote>, mut socket: WebSocket) {
     }
     detach(&remote, &mut attachment);
     drop(connection);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn other_sites_cannot_call_the_api() {
+        let origin = "https://pc.tailnet.ts.net:8443";
+        let with = |value: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            if let Some(value) = value {
+                headers.insert(header::ORIGIN, HeaderValue::from_str(value).unwrap());
+            }
+            headers
+        };
+        let login = "/api/passkey/login";
+        assert!(cross_site(
+            &with(Some("https://evil.example")),
+            login,
+            origin
+        ));
+        assert!(cross_site(
+            &with(Some("null")),
+            "/api/passkey/login/options",
+            origin
+        ));
+        assert!(cross_site(
+            &with(Some("https://pc.tailnet.ts.net")),
+            login,
+            origin
+        ));
+        assert!(!cross_site(&with(Some(origin)), login, origin));
+        assert!(!cross_site(&with(None), login, origin));
+        // Static files may be loaded from anywhere; they hold no secrets.
+        assert!(!cross_site(
+            &with(Some("https://evil.example")),
+            "/app.js",
+            origin
+        ));
+    }
 }
