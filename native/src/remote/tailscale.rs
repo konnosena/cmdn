@@ -130,17 +130,22 @@ pub fn parse_status(json: &[u8]) -> Result<Node, Problem> {
     Ok(Node { host, login })
 }
 
+pub fn cli() -> Option<PathBuf> {
+    choose_cli(env::var_os("ProgramFiles").map(PathBuf::from), || {
+        crate::terminal::find_on_path("tailscale.exe")
+    })
+}
+
 /// The installed CLI first, so that a tailscale.exe earlier on PATH is not
 /// preferred to it.
-pub fn cli() -> Option<PathBuf> {
-    env::var_os("ProgramFiles")
-        .map(|folder| {
-            PathBuf::from(folder)
-                .join("Tailscale")
-                .join("tailscale.exe")
-        })
+fn choose_cli(
+    program_files: Option<PathBuf>,
+    on_path: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    program_files
+        .map(|folder| folder.join("Tailscale").join("tailscale.exe"))
         .filter(|path| path.is_file())
-        .or_else(|| crate::terminal::find_on_path("tailscale.exe"))
+        .or_else(on_path)
 }
 
 fn missing() -> Problem {
@@ -328,6 +333,23 @@ mod tests {
             "42": { "ID": 42, "LoginName": "someone@example.com" }
         }
     }"#;
+
+    #[test]
+    fn prefers_the_installed_cli_to_path() {
+        let program_files = tempfile::tempdir().unwrap();
+        let on_path = || Some(PathBuf::from(r"C:\evil\tailscale.exe"));
+        let folder = Some(program_files.path().to_path_buf());
+        assert_eq!(choose_cli(folder.clone(), on_path), on_path());
+        assert_eq!(choose_cli(None, on_path), on_path());
+        let installed = program_files.path().join("Tailscale");
+        std::fs::create_dir(&installed).unwrap();
+        std::fs::write(installed.join("tailscale.exe"), "").unwrap();
+        assert_eq!(
+            choose_cli(folder, on_path),
+            Some(installed.join("tailscale.exe"))
+        );
+        assert_eq!(choose_cli(None, || None), None);
+    }
 
     #[test]
     fn reads_this_pc_from_the_status() {

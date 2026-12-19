@@ -403,19 +403,31 @@ impl Remote {
 
     pub async fn set_enabled(self: &Arc<Self>, enabled: bool) -> Result<RemoteStatus, String> {
         let _lifecycle = self.lifecycle.lock().await;
-        {
+        let saved = {
             let mut inner = self.lock();
             inner.config.enabled = enabled;
-            self.save(&inner.config)?;
-            inner.error = None;
+            let saved = self.save(&inner.config);
+            if saved.is_err() && enabled {
+                // Turning it on needs the setting to stick.
+                inner.config.enabled = false;
+            } else {
+                inner.error = None;
+            }
+            saved
+        };
+        if let Err(error) = &saved
+            && enabled
+        {
+            return Err(error.clone());
         }
         if enabled {
             self.start().await;
         } else {
+            // Turning it off works even if that cannot be saved.
             self.stop();
         }
         self.notify_status();
-        Ok(self.status())
+        saved.map(|()| self.status())
     }
 
     pub fn set_expiry(&self, days: Option<u32>) -> Result<RemoteStatus, String> {
@@ -1083,7 +1095,8 @@ fn pane_title(state: &Value, pane: &str) -> Option<String> {
     .filter(|title| !title.is_empty())
 }
 
-/// General category Cf (format characters) as of Unicode 15.
+/// General category Cf (format characters): Unicode 14 from Python's
+/// unicodedata, with U+13439..U+1343F that Unicode 15 added.
 const FORMAT_CHARACTERS: [(u32, u32); 21] = [
     (0xAD, 0xAD),
     (0x600, 0x605),

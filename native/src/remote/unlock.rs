@@ -246,6 +246,7 @@ impl Unlock {
         self.sessions.clear();
         self.register.clear();
         self.spent.clear();
+        self.failures.clear();
         self.key = random_bytes();
     }
 

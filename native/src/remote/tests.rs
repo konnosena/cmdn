@@ -744,6 +744,26 @@ fn revoking_ends_sessions_even_if_saving_fails() {
 }
 
 #[test]
+fn turning_off_stops_even_if_saving_fails() {
+    let paired = paired();
+    let remote = &paired.remote;
+    remote.lock().config.enabled = true;
+    pretend_running(remote);
+    let session = register(&paired, &Authenticator::new()).session;
+    let profile = remote.profile.clone();
+    fs::remove_dir_all(&profile).unwrap();
+    fs::write(&profile, "").unwrap();
+    assert!(tauri::async_runtime::block_on(remote.set_enabled(false)).is_err());
+    let status = remote.status();
+    assert!(!status.enabled && !status.running);
+    assert_eq!(remote.unlocked(Some(&session)), None);
+    // Turning on without saving does not start anything.
+    assert!(tauri::async_runtime::block_on(remote.set_enabled(true)).is_err());
+    assert!(!remote.status().enabled);
+    fs::remove_file(&profile).unwrap();
+}
+
+#[test]
 fn stopping_forgets_pending_phones_and_connections() {
     let paired = paired();
     let remote = &paired.remote;

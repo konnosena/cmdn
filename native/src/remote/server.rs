@@ -678,7 +678,12 @@ async fn session(remote: Arc<Remote>, mut socket: WebSocket, permit: Unauthentic
             message = socket.recv() => match message {
                 Some(Ok(Message::Text(message))) => {
                     if !connection.activity() {
-                        let _ = socket.send(close(CLOSE_LOCKED, "locked")).await;
+                        let (code, reason) = if remote.has_device(&device) {
+                            (CLOSE_LOCKED, "locked")
+                        } else {
+                            (CLOSE_UNAUTHORIZED, "revoked")
+                        };
+                        let _ = socket.send(close(code, reason)).await;
                         break;
                     }
                     handle(&remote, &mut socket, &mut attachment, &message).await
