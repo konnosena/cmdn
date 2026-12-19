@@ -1,12 +1,19 @@
 //! HTTP and WebSocket server on 127.0.0.1, reached through `tailscale serve`.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
     body::Bytes,
     extract::{
-        DefaultBodyLimit, Path, Request, State,
+        ConnectInfo, DefaultBodyLimit, Path, Request, State,
+        rejection::ExtensionRejection,
         ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, HeaderValue, StatusCode, header},
@@ -22,6 +29,7 @@ use super::{
     Broadcast, Remote, assets,
     auth::PairError,
     passkey::{Connection, LoginRequest, PasskeyError, RegistrationRequest},
+    peer::Peer,
     push,
     tailscale::HTTPS_PORT,
     webauthn::Party,
@@ -33,6 +41,9 @@ use crate::{
 
 const MAX_UPLOAD: usize = 20 << 20;
 const MAX_PASSKEY: usize = 64 << 10;
+const MAX_PUSH_BODY: usize = 8 << 10;
+/// WebSockets that have not sent a valid session yet.
+const MAX_UNAUTHENTICATED: usize = 16;
 const MAX_MESSAGE: usize = 1 << 20;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const PANE_QUEUE: usize = 256;
@@ -48,6 +59,8 @@ struct Gate {
     login: String,
     /// The WebAuthn RP ID: the host name without the port.
     rp_id: String,
+    /// Content-Security-Policy of the page.
+    policy: HeaderValue,
 }
 
 impl Gate {
@@ -63,6 +76,17 @@ impl Gate {
 struct App {
     remote: Arc<Remote>,
     gate: Arc<Gate>,
+    unauthenticated: Arc<AtomicUsize>,
+}
+
+/// The page's policy. The meta tag in index.html allows any wss: host,
+/// since it cannot know this one; both apply.
+fn policy(host: &str) -> String {
+    format!(
+        "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+         img-src 'self' data: blob:; font-src 'self'; connect-src 'self' wss://{host}; \
+         manifest-src 'self'; worker-src 'self'; base-uri 'none'; frame-ancestors 'none'"
+    )
 }
 
 pub(super) fn router(remote: Arc<Remote>, node: &super::Node) -> Router {
@@ -71,10 +95,12 @@ pub(super) fn router(remote: Arc<Remote>, node: &super::Node) -> Router {
         remote,
         gate: Arc::new(Gate {
             origin: format!("https://{host}"),
+            policy: HeaderValue::from_str(&policy(&host)).expect("host names are header-safe"),
             host,
             login: node.login.clone(),
             rp_id: node.host.clone(),
         }),
+        unauthenticated: Arc::new(AtomicUsize::new(0)),
     };
     let passkey_limit = DefaultBodyLimit::max(MAX_PASSKEY);
     Router::new()
@@ -90,7 +116,12 @@ pub(super) fn router(remote: Arc<Remote>, node: &super::Node) -> Router {
         )
         .route("/api/passkey/login", post(login).layer(passkey_limit))
         .route("/api/vapid", get(vapid))
-        .route("/api/push", post(subscribe).delete(unsubscribe))
+        .route(
+            "/api/push",
+            post(subscribe)
+                .delete(unsubscribe)
+                .layer(DefaultBodyLimit::max(MAX_PUSH_BODY)),
+        )
         .route(
             "/api/upload",
             post(upload).layer(DefaultBodyLimit::max(MAX_UPLOAD)),
@@ -110,19 +141,28 @@ fn header_is(headers: &HeaderMap, name: impl header::AsHeaderName, expected: &st
 }
 
 /// Whether a request comes from a page of another site. Browsers send
-/// `Origin` on cross-site requests, which could otherwise trip the shared
-/// login limit or evict challenges from a page the owner happens to visit.
+/// `Origin` on cross-site requests, and `Sec-Fetch-Site` on most others.
 fn cross_site(headers: &HeaderMap, path: &str, origin: &str) -> bool {
     path.starts_with("/api/")
-        && headers.contains_key(header::ORIGIN)
-        && !header_is(headers, header::ORIGIN, origin)
+        && ((headers.contains_key(header::ORIGIN) && !header_is(headers, header::ORIGIN, origin))
+            || header_is(headers, "sec-fetch-site", "cross-site")
+            || header_is(headers, "sec-fetch-site", "same-site"))
 }
 
 /// Only requests that came through this PC's `tailscale serve` from the
 /// PC owner's own Tailscale account, and not from another site, get through.
-async fn gate(State(app): State<App>, request: Request, next: Next) -> Response {
+/// The Tailscale headers mean something only on connections from the
+/// Tailscale daemon; any local program could send them.
+async fn gate(
+    State(app): State<App>,
+    peer: Result<ConnectInfo<Peer>, ExtensionRejection>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let trusted = peer.is_ok_and(|ConnectInfo(peer)| peer.trusted);
     let headers = request.headers();
-    if !header_is(headers, header::HOST, &app.gate.host)
+    if !trusted
+        || !header_is(headers, header::HOST, &app.gate.host)
         || !header_is(headers, "tailscale-user-login", &app.gate.login)
         || cross_site(headers, request.uri().path(), &app.gate.origin)
     {
@@ -283,20 +323,26 @@ async fn subscribe(State(app): State<App>, headers: HeaderMap, body: Bytes) -> R
         Ok(id) => id,
         Err(response) => return response,
     };
-    let Ok(request) = serde_json::from_slice::<SubscribeRequest>(&body) else {
-        return error(
+    let unreadable = || {
+        error(
             StatusCode::BAD_REQUEST,
             "通知の登録内容を読み取れませんでした。",
-        );
+        )
     };
-    if push::subscription(&request.subscription).is_none() {
-        return error(
+    let Ok(request) = serde_json::from_slice::<SubscribeRequest>(&body) else {
+        return unreadable();
+    };
+    match push::sanitize(&request.subscription) {
+        Ok(subscription) => {
+            app.remote.add_push(&id, subscription);
+            Json(json!({})).into_response()
+        }
+        Err(push::Rejected::Malformed) => unreadable(),
+        Err(push::Rejected::Service) => error(
             StatusCode::BAD_REQUEST,
-            "通知の登録内容を読み取れませんでした。",
-        );
+            "このブラウザーの通知サービスには対応していません。",
+        ),
     }
-    app.remote.add_push(&id, request.subscription);
-    Json(json!({})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -361,7 +407,7 @@ async fn upload(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Resp
     }
 }
 
-fn file(path: &str, bytes: &'static [u8]) -> Response {
+fn file(gate: &Gate, path: &str, bytes: &'static [u8]) -> Response {
     let mut response = bytes.into_response();
     let headers = response.headers_mut();
     headers.insert(
@@ -381,20 +427,42 @@ fn file(path: &str, bytes: &'static [u8]) -> Response {
     if path == "sw.js" {
         headers.insert("service-worker-allowed", HeaderValue::from_static("/"));
     }
+    if path.ends_with(".html") {
+        headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+        headers.insert(header::CONTENT_SECURITY_POLICY, gate.policy.clone());
+    }
     response
 }
 
-async fn index() -> Response {
-    match assets::get("index.html") {
-        Some(bytes) => file("index.html", bytes),
-        None => file("index.html", assets::NOT_BUILT.as_bytes()),
+async fn index(State(app): State<App>) -> Response {
+    let bytes = assets::get("index.html").unwrap_or(assets::NOT_BUILT.as_bytes());
+    file(&app.gate, "index.html", bytes)
+}
+
+async fn asset(State(app): State<App>, Path(path): Path<String>) -> Response {
+    match assets::get(&path) {
+        Some(bytes) => file(&app.gate, &path, bytes),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
-async fn asset(Path(path): Path<String>) -> Response {
-    match assets::get(&path) {
-        Some(bytes) => file(&path, bytes),
-        None => StatusCode::NOT_FOUND.into_response(),
+/// A WebSocket that has not authenticated yet.
+struct Unauthenticated(Arc<AtomicUsize>);
+
+impl Unauthenticated {
+    fn take(count: &Arc<AtomicUsize>) -> Option<Self> {
+        count
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |open| {
+                (open < MAX_UNAUTHENTICATED).then_some(open + 1)
+            })
+            .ok()
+            .map(|_| Self(count.clone()))
+    }
+}
+
+impl Drop for Unauthenticated {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -408,9 +476,12 @@ async fn websocket(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let Some(permit) = Unauthenticated::take(&app.unauthenticated) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     upgrade
         .max_message_size(MAX_MESSAGE)
-        .on_upgrade(move |socket| session(app.remote, socket))
+        .on_upgrade(move |socket| session(app.remote, socket, permit))
 }
 
 #[derive(Deserialize)]
@@ -577,10 +648,12 @@ async fn handle(
     }
 }
 
-async fn session(remote: Arc<Remote>, mut socket: WebSocket) {
+async fn session(remote: Arc<Remote>, mut socket: WebSocket, permit: Unauthenticated) {
     // Subscribe first so that a revocation during authentication is not missed.
     let mut broadcasts = remote.broadcast.subscribe();
-    let Some(connection) = first_frame(&remote, &mut socket).await else {
+    let connection = first_frame(&remote, &mut socket).await;
+    drop(permit);
+    let Some(connection) = connection else {
         let _ = socket
             .send(text(json!({
                 "type": "error",
@@ -604,7 +677,10 @@ async fn session(remote: Arc<Remote>, mut socket: WebSocket) {
         let result = tokio::select! {
             message = socket.recv() => match message {
                 Some(Ok(Message::Text(message))) => {
-                    connection.activity();
+                    if !connection.activity() {
+                        let _ = socket.send(close(CLOSE_LOCKED, "locked")).await;
+                        break;
+                    }
                     handle(&remote, &mut socket, &mut attachment, &message).await
                 }
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
@@ -635,6 +711,10 @@ async fn session(remote: Arc<Remote>, mut socket: WebSocket) {
                     socket.send(Message::Text(remote.state_message().as_ref().into())).await
                 }
             },
+            () = tokio::time::sleep_until(connection.ends) => {
+                let _ = socket.send(close(CLOSE_LOCKED, "expired")).await;
+                break;
+            }
             event = next_event(&mut attachment) => match event {
                 Some(PaneEvent::Data(bytes)) => socket.send(Message::Binary(bytes.into())).await,
                 Some(PaneEvent::Size(Size { cols, rows })) => {
@@ -701,11 +781,115 @@ mod tests {
         ));
         assert!(!cross_site(&with(Some(origin)), login, origin));
         assert!(!cross_site(&with(None), login, origin));
+        // Without Origin, Sec-Fetch-Site still tells.
+        let fetch = |site: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("sec-fetch-site", HeaderValue::from_str(site).unwrap());
+            cross_site(&headers, "/api/ws", origin)
+        };
+        assert!(fetch("cross-site"));
+        assert!(fetch("same-site"));
+        assert!(!fetch("same-origin"));
+        assert!(!fetch("none"));
         // Static files may be loaded from anywhere; they hold no secrets.
         assert!(!cross_site(
             &with(Some("https://evil.example")),
             "/app.js",
             origin
         ));
+    }
+
+    const HOST: &str = "pc.tailnet.ts.net";
+
+    fn app() -> (tempfile::TempDir, Router) {
+        let profile = tempfile::tempdir().unwrap();
+        let remote = Remote::new(
+            profile.path().into(),
+            crate::terminal::Terminals::default(),
+            Arc::new(|_, _| {}),
+        );
+        let node = super::super::Node {
+            host: HOST.into(),
+            login: "me@example.com".into(),
+        };
+        (profile, router(remote, &node))
+    }
+
+    /// Serves on a loopback port and returns the raw response to a request
+    /// that carries what `tailscale serve` would add.
+    fn fetch(serve: impl FnOnce(tokio::net::TcpListener) -> tokio::task::JoinHandle<()>) -> String {
+        use std::io::{Read, Write};
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let _server = {
+            let _context = runtime.enter();
+            serve(listener)
+        };
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        write!(
+            stream,
+            "GET / HTTP/1.1\r\nHost: {HOST}:8443\r\nTailscale-User-Login: me@example.com\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        let _ = stream.read_to_string(&mut response);
+        runtime.shutdown_background();
+        response
+    }
+
+    #[test]
+    fn local_programs_cannot_pose_as_tailscale() {
+        let (_profile, router) = app();
+        let response = fetch(|listener| {
+            tokio::spawn(async move {
+                let service = router.into_make_service_with_connect_info::<Peer>();
+                let _ = axum::serve(listener, service).await;
+            })
+        });
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    }
+
+    #[test]
+    fn the_page_cannot_be_framed() {
+        use axum::extract::connect_info::MockConnectInfo;
+        let (_profile, router) = app();
+        let router = router.layer(MockConnectInfo(Peer { trusted: true }));
+        let response = fetch(|listener| {
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            })
+        });
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let response = response.to_ascii_lowercase();
+        assert!(response.contains("x-frame-options: deny"), "{response}");
+        assert!(
+            response.contains(&format!(
+                "content-security-policy: default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' wss://{HOST}:8443;"
+            )),
+            "{response}"
+        );
+        assert!(response.contains("frame-ancestors 'none'"), "{response}");
+    }
+
+    #[test]
+    fn unauthenticated_sockets_are_capped() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let permits: Vec<_> = (0..MAX_UNAUTHENTICATED)
+            .map(|_| Unauthenticated::take(&count).unwrap())
+            .collect();
+        assert!(Unauthenticated::take(&count).is_none());
+        drop(permits);
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert!(Unauthenticated::take(&count).is_some());
     }
 }

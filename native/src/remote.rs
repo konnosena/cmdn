@@ -4,6 +4,7 @@
 mod assets;
 mod auth;
 mod passkey;
+mod peer;
 mod push;
 mod server;
 mod tailscale;
@@ -169,11 +170,14 @@ pub struct DeviceStatus {
     name: String,
     /// Milliseconds since the Unix epoch.
     created: u64,
-    last_seen: u64,
+    /// `None` while pending.
+    last_seen: Option<u64>,
     push: bool,
     /// An unlocked WebSocket from this device is open.
     connected: bool,
     passkey: bool,
+    /// Redeemed a pairing code but has no passkey yet.
+    pending: bool,
     /// Milliseconds since the Unix epoch, or `None` without a limit.
     expires_at: Option<u64>,
 }
@@ -328,6 +332,8 @@ impl Remote {
 
     pub fn status(&self) -> RemoteStatus {
         let inner = self.lock();
+        // Sockets close a moment after stopping; they no longer count.
+        let running = inner.running.is_some();
         RemoteStatus {
             enabled: inner.config.enabled,
             running: inner.running.is_some(),
@@ -343,20 +349,22 @@ impl Remote {
                     id: device.id.clone(),
                     name: device.name.clone(),
                     created: device.created,
-                    last_seen: device.last_seen,
+                    last_seen: Some(device.last_seen),
                     push: !device.push_subscriptions.is_empty(),
-                    connected: inner.connections.contains_key(&device.id),
+                    connected: running && inner.connections.contains_key(&device.id),
                     passkey: device.passkey.is_some(),
+                    pending: false,
                     expires_at: device.expires_at(inner.config.expiry_days),
                 })
                 .chain(inner.pending.iter().map(|pending| DeviceStatus {
                     id: pending.id.clone(),
                     name: pending.name.clone(),
                     created: pending.created,
-                    last_seen: pending.created,
+                    last_seen: None,
                     push: false,
                     connected: false,
                     passkey: false,
+                    pending: true,
                     expires_at: Some(pending.expires_at),
                 }))
                 .collect(),
@@ -414,14 +422,15 @@ impl Remote {
         if days.is_some_and(|days| !EXPIRY_CHOICES.contains(&days)) {
             return Err("登録の期限は 7 日、30 日、90 日、無期限のいずれかです。".into());
         }
-        {
+        let saved = {
             let mut inner = self.lock();
             inner.config.expiry_days = days;
-            self.save(&inner.config)?;
-        }
+            self.save(&inner.config)
+        };
+        // A shorter limit applies even if it could not be saved.
         self.sweep();
         self.notify_status();
-        Ok(self.status())
+        saved.map(|()| self.status())
     }
 
     /// Removes devices that were not used within the expiry period, closing
@@ -569,7 +578,8 @@ impl Remote {
         let router = server::router(self.clone(), &node);
         let stopped = shutdown.clone();
         tokio::spawn(async move {
-            let _ = axum::serve(listener, router)
+            let service = router.into_make_service_with_connect_info::<peer::Peer>();
+            let _ = axum::serve(listener, service)
                 .with_graceful_shutdown(async move { stopped.notified().await })
                 .await;
         });
@@ -657,6 +667,7 @@ impl Remote {
         let running = {
             let mut inner = self.lock();
             inner.pairing = None;
+            inner.pending.clear();
             inner.unlock.clear();
             inner.running.take()
         };
@@ -686,6 +697,7 @@ impl Remote {
                 return;
             }
             inner.pairing = None;
+            inner.pending.clear();
             inner.unlock.clear();
             inner.error = Some(serve_ended(&output));
             inner.running.take()
@@ -715,20 +727,22 @@ impl Remote {
         Ok(code)
     }
 
+    /// Removes a device. Its sessions and sockets end even if the change
+    /// cannot be saved; the error is still reported.
     pub fn revoke(&self, id: &str) -> Result<RemoteStatus, String> {
-        {
+        let saved = {
             let mut inner = self.lock();
             inner.pending.retain(|pending| pending.id != id);
             inner.config.devices.retain(|device| device.id != id);
             inner.unlock.forget(id);
-            self.save(&inner.config)?;
-        }
+            self.save(&inner.config)
+        };
         let _ = self.broadcast.send(Broadcast::Revoked(
             id.into(),
             "このスマホの登録は削除されました。",
         ));
         self.notify_status();
-        Ok(self.status())
+        saved.map(|()| self.status())
     }
 
     pub fn publish(&self, state: Value) {
@@ -907,12 +921,7 @@ impl Remote {
             auth::redeem(&mut inner.pairing, code, now)?;
             let ticket = auth::new_token();
             let id = auth::new_id();
-            let name: String = name.trim().chars().take(60).collect();
-            let name = if name.is_empty() {
-                "スマホ".to_string()
-            } else {
-                name
-            };
+            let name = device_name(name);
             let created = now_ms();
             inner.pending.push(Pending {
                 id: id.clone(),
@@ -1072,6 +1081,52 @@ fn pane_title(state: &Value, pane: &str) -> Option<String> {
         _ => tab.into(),
     })
     .filter(|title| !title.is_empty())
+}
+
+/// General category Cf (format characters) as of Unicode 15.
+const FORMAT_CHARACTERS: [(u32, u32); 21] = [
+    (0xAD, 0xAD),
+    (0x600, 0x605),
+    (0x61C, 0x61C),
+    (0x6DD, 0x6DD),
+    (0x70F, 0x70F),
+    (0x890, 0x891),
+    (0x8E2, 0x8E2),
+    (0x180E, 0x180E),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x2064),
+    (0x2066, 0x206F),
+    (0xFEFF, 0xFEFF),
+    (0xFFF9, 0xFFFB),
+    (0x110BD, 0x110BD),
+    (0x110CD, 0x110CD),
+    (0x13430, 0x1343F),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0001, 0xE0001),
+    (0xE0020, 0xE007F),
+];
+const MAX_NAME: usize = 60;
+
+/// The name a phone gave itself, without control or format characters
+/// (which could reorder or hide text where it is shown).
+fn device_name(name: &str) -> String {
+    let name: String = name
+        .chars()
+        .filter(|c| {
+            let code = u32::from(*c);
+            !c.is_control()
+                && !FORMAT_CHARACTERS
+                    .iter()
+                    .any(|(first, last)| (*first..=*last).contains(&code))
+        })
+        .collect();
+    let name: String = name.trim().chars().take(MAX_NAME).collect();
+    match name.trim_end() {
+        "" => "スマホ".into(),
+        name => name.into(),
+    }
 }
 
 fn qr_svg(text: &str) -> Result<String, String> {

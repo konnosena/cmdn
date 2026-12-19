@@ -45,18 +45,63 @@ impl Vapid {
     }
 }
 
-/// Reads the parts of a browser's PushSubscription JSON that a push needs.
-pub fn subscription(value: &Value) -> Option<WebPushBuilder> {
-    let endpoint = value.get("endpoint")?.as_str()?;
-    if !endpoint.starts_with("https://") {
-        return None;
+const MAX_ENDPOINT: usize = 2048;
+/// The push services of Chrome, Safari, Firefox and Edge.
+const PUSH_HOSTS: [&str; 2] = ["fcm.googleapis.com", "updates.push.services.mozilla.com"];
+const PUSH_DOMAINS: [&str; 2] = [".push.apple.com", ".notify.windows.com"];
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Rejected {
+    Malformed,
+    /// The endpoint is not a known browser push service.
+    Service,
+}
+
+fn push_service(endpoint: &str) -> bool {
+    let Ok(url) = url::Url::parse(endpoint) else {
+        return false;
+    };
+    let Some(url::Host::Domain(host)) = url.host() else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && (PUSH_HOSTS.contains(&host) || PUSH_DOMAINS.iter().any(|domain| host.ends_with(domain)))
+}
+
+fn key_of_length(value: &Value, length: usize) -> Option<String> {
+    let text = value.as_str()?.trim_end_matches('=');
+    let bytes = Base64UrlUnpadded::decode_vec(text).ok()?;
+    (bytes.len() == length).then(|| text.to_string())
+}
+
+/// Keeps only what a push needs from a browser's PushSubscription JSON:
+/// the endpoint and the keys, checked.
+pub fn sanitize(value: &Value) -> Result<Value, Rejected> {
+    let endpoint = value
+        .get("endpoint")
+        .and_then(Value::as_str)
+        .filter(|endpoint| endpoint.len() <= MAX_ENDPOINT)
+        .ok_or(Rejected::Malformed)?;
+    let keys = value.get("keys").ok_or(Rejected::Malformed)?;
+    let p256dh = keys
+        .get("p256dh")
+        .and_then(|key| key_of_length(key, 65))
+        .ok_or(Rejected::Malformed)?;
+    let auth = keys
+        .get("auth")
+        .and_then(|key| key_of_length(key, 16))
+        .ok_or(Rejected::Malformed)?;
+    if !push_service(endpoint) {
+        return Err(Rejected::Service);
     }
-    let keys = value.get("keys")?;
-    serde_json::from_value(json!({
-        "endpoint": endpoint,
-        "keys": { "p256dh": keys.get("p256dh")?, "auth": keys.get("auth")? },
-    }))
-    .ok()
+    Ok(json!({ "endpoint": endpoint, "keys": { "p256dh": p256dh, "auth": auth } }))
+}
+
+fn subscription(value: &Value) -> Option<WebPushBuilder> {
+    serde_json::from_value(sanitize(value).ok()?).ok()
 }
 
 #[derive(Debug)]
@@ -144,7 +189,7 @@ mod tests {
         let secret = SecretKey::from_slice(&[7; 32]).unwrap();
         let auth = [3u8; 16];
         let subscription = json!({
-            "endpoint": "https://push.example.com/send/abc",
+            "endpoint": "https://fcm.googleapis.com/fcm/send/abc",
             "expirationTime": null,
             "keys": {
                 "p256dh": Base64UrlUnpadded::encode_string(
@@ -164,9 +209,81 @@ mod tests {
         assert_eq!(plain, b"{\"title\":\"t\"}");
     }
 
+    fn keys() -> Value {
+        let secret = SecretKey::from_slice(&[7; 32]).unwrap();
+        json!({
+            "p256dh": Base64UrlUnpadded::encode_string(
+                secret.public_key().to_encoded_point(false).as_bytes()
+            ),
+            "auth": Base64UrlUnpadded::encode_string(&[3; 16]),
+        })
+    }
+
     #[test]
-    fn rejects_unusable_subscriptions() {
-        assert!(subscription(&json!({"endpoint": "http://example.com", "keys": {}})).is_none());
-        assert!(subscription(&json!({"endpoint": "https://example.com"})).is_none());
+    fn only_browser_push_services_are_accepted() {
+        let with = |endpoint: &str| sanitize(&json!({ "endpoint": endpoint, "keys": keys() }));
+        for endpoint in [
+            "https://fcm.googleapis.com/fcm/send/abc",
+            "https://web.push.apple.com/QGx",
+            "https://api.push.apple.com/x",
+            "https://updates.push.services.mozilla.com/wpush/v2/gAAA",
+            "https://wns2-par02p.notify.windows.com/w/?token=BQY",
+            "https://FCM.googleapis.com/fcm/send/abc",
+        ] {
+            assert!(with(endpoint).is_ok(), "{endpoint}");
+        }
+        for endpoint in [
+            "http://fcm.googleapis.com/fcm/send/abc",
+            "https://fcm.googleapis.com.evil.example/x",
+            "https://evil.example/fcm.googleapis.com",
+            "https://fcm.googleapis.com@evil.example/x",
+            "https://user@fcm.googleapis.com/x",
+            "https://fcm.googleapis.com:444/x",
+            "https://push.apple.com/x",
+            "https://evilnotify.windows.com/x",
+            "https://127.0.0.1/x",
+            "https://localhost/x",
+            "not a url",
+        ] {
+            assert_eq!(with(endpoint), Err(Rejected::Service), "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn subscriptions_keep_only_checked_keys() {
+        let endpoint = "https://fcm.googleapis.com/fcm/send/abc";
+        let clean = sanitize(&json!({
+            "endpoint": endpoint,
+            "expirationTime": null,
+            "keys": keys(),
+            "extra": "x".repeat(100),
+        }))
+        .unwrap();
+        assert_eq!(clean, json!({ "endpoint": endpoint, "keys": keys() }));
+        let mut short = keys();
+        short["auth"] = Base64UrlUnpadded::encode_string(&[3; 15]).into();
+        let mut long = keys();
+        long["p256dh"] = Base64UrlUnpadded::encode_string(&[4; 66]).into();
+        for keys in [short, long, json!({}), json!({ "p256dh": 1, "auth": [] })] {
+            assert_eq!(
+                sanitize(&json!({ "endpoint": endpoint, "keys": keys })),
+                Err(Rejected::Malformed)
+            );
+        }
+        let huge = format!("{endpoint}/{}", "a".repeat(MAX_ENDPOINT));
+        assert_eq!(
+            sanitize(&json!({ "endpoint": huge, "keys": keys() })),
+            Err(Rejected::Malformed)
+        );
+        assert_eq!(
+            sanitize(&json!({ "endpoint": endpoint })),
+            Err(Rejected::Malformed)
+        );
+        // A stored subscription to anything else is never sent to.
+        let stored = json!({ "endpoint": "https://push.example.com/x", "keys": keys() });
+        assert!(matches!(
+            encrypt(&Vapid::generate(), &stored, b"x"),
+            Err(Failure::Gone)
+        ));
     }
 }

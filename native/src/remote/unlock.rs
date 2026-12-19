@@ -6,20 +6,25 @@ use std::{
     time::{Duration, Instant},
 };
 
+use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 
 use super::auth::{new_token, random_bytes};
 
 pub const CHALLENGE_LIFETIME: Duration = Duration::from_secs(2 * 60);
 pub const SESSION_IDLE: Duration = Duration::from_secs(15 * 60);
+/// A session ends this long after the passkey check even while in use.
+pub const SESSION_LIFETIME: Duration = Duration::from_secs(12 * 60 * 60);
 const FAILURE_WINDOW: Duration = Duration::from_secs(10 * 60);
 const MAX_FAILURES: usize = 10;
-/// Login challenges are not tied to a device, so only this many are kept.
-const MAX_LOGIN_CHALLENGES: usize = 32;
-/// The failure counter that every login shares. Device ids are base64url,
-/// so they never collide with it.
-pub const LOGIN: &str = "*login";
+const NONCE: usize = 16;
+const ISSUED: usize = 8;
+const TAG: usize = 32;
+/// A login challenge: nonce, time of issue, and a MAC over both.
+pub const LOGIN_CHALLENGE: usize = NONCE + ISSUED + TAG;
+const LOGIN_PURPOSE: &[u8] = b"cmdn login challenge";
+
+type HmacSha256 = Hmac<Sha256>;
 
 struct Challenge {
     bytes: [u8; 32],
@@ -41,25 +46,46 @@ impl Challenge {
 
 struct Session {
     device: String,
+    opened: Instant,
     active: Instant,
-    /// Open WebSockets using this session; it never expires while one is open.
+    /// Open WebSockets using this session; it is never idle while one is open.
     sockets: usize,
 }
 
 impl Session {
     fn expired(&self, now: Instant) -> bool {
-        self.sockets == 0 && now.saturating_duration_since(self.active) >= SESSION_IDLE
+        now.saturating_duration_since(self.opened) >= SESSION_LIFETIME
+            || (self.sockets == 0 && now.saturating_duration_since(self.active) >= SESSION_IDLE)
     }
 }
 
-#[derive(Default)]
 pub struct Unlock {
     /// At most one outstanding registration challenge per pending device.
     register: HashMap<String, Challenge>,
-    login: VecDeque<Challenge>,
+    /// Signs login challenges, so that any number can be outstanding without
+    /// keeping them. New for every run and every stop.
+    key: [u8; 32],
+    epoch: Instant,
+    /// Login challenges already answered, until they expire.
+    spent: HashMap<[u8; TAG], Instant>,
     /// Keyed by the SHA-256 hash of the session token.
     sessions: HashMap<[u8; 32], Session>,
+    /// Failed passkey checks per device: of its credential once registered,
+    /// of its registration while pending.
     failures: HashMap<String, VecDeque<Instant>>,
+}
+
+impl Default for Unlock {
+    fn default() -> Self {
+        Self {
+            register: HashMap::new(),
+            key: random_bytes(),
+            epoch: Instant::now(),
+            spent: HashMap::new(),
+            sessions: HashMap::new(),
+            failures: HashMap::new(),
+        }
+    }
 }
 
 fn key(session: &str) -> [u8; 32] {
@@ -81,27 +107,50 @@ impl Unlock {
         challenge.fresh(now).then_some(challenge.bytes)
     }
 
-    pub fn issue_login(&mut self, now: Instant) -> [u8; 32] {
-        self.login.retain(|challenge| challenge.fresh(now));
-        if self.login.len() >= MAX_LOGIN_CHALLENGES {
-            self.login.pop_front();
+    /// Nanoseconds since this run's epoch, negative before it.
+    fn clock(&self, now: Instant) -> i64 {
+        match now.checked_duration_since(self.epoch) {
+            Some(after) => after.as_nanos() as i64,
+            None => -(self.epoch.duration_since(now).as_nanos() as i64),
         }
-        let challenge = Challenge::new(now);
-        let bytes = challenge.bytes;
-        self.login.push_back(challenge);
-        bytes
     }
 
-    /// Consumes the login challenge the phone answered, if it is outstanding
-    /// and unexpired.
+    fn tag(&self, signed: &[u8]) -> HmacSha256 {
+        let mut mac = HmacSha256::new_from_slice(&self.key).expect("HMAC takes any key length");
+        mac.update(LOGIN_PURPOSE);
+        mac.update(signed);
+        mac
+    }
+
+    pub fn issue_login(&self, now: Instant) -> Vec<u8> {
+        let mut challenge = Vec::with_capacity(LOGIN_CHALLENGE);
+        challenge.extend_from_slice(&random_bytes::<NONCE>());
+        challenge.extend_from_slice(&self.clock(now).to_be_bytes());
+        let tag = self.tag(&challenge).finalize().into_bytes();
+        challenge.extend_from_slice(&tag);
+        challenge
+    }
+
+    /// Consumes a login challenge if this run issued it, it is unexpired and
+    /// it was not answered before.
     pub fn take_login(&mut self, presented: &[u8], now: Instant) -> bool {
-        let found = self
-            .login
-            .iter()
-            .position(|challenge| bool::from(challenge.bytes.ct_eq(presented)));
-        found
-            .and_then(|index| self.login.remove(index))
-            .is_some_and(|challenge| challenge.fresh(now))
+        if presented.len() != LOGIN_CHALLENGE {
+            return false;
+        }
+        let (signed, tag) = presented.split_at(NONCE + ISSUED);
+        if self.tag(signed).verify_slice(tag).is_err() {
+            return false;
+        }
+        let issued = i64::from_be_bytes(signed[NONCE..].try_into().unwrap());
+        let age = self.clock(now).saturating_sub(issued);
+        if !(0..CHALLENGE_LIFETIME.as_nanos() as i64).contains(&age) {
+            return false;
+        }
+        self.spent.retain(|_, expires| *expires > now);
+        let expires = now + CHALLENGE_LIFETIME;
+        self.spent
+            .insert(tag.try_into().unwrap(), expires)
+            .is_none()
     }
 
     fn recent_failures(&mut self, key: &str, now: Instant) -> usize {
@@ -121,14 +170,18 @@ impl Unlock {
         count
     }
 
-    /// Whether too many passkey checks failed recently for `key`: a pending
-    /// device for registrations, or `LOGIN` for every login.
-    pub fn limited(&mut self, key: &str, now: Instant) -> bool {
-        self.recent_failures(key, now) >= MAX_FAILURES
+    /// Whether too many passkey checks for this device failed recently.
+    pub fn limited(&mut self, device: &str, now: Instant) -> bool {
+        self.recent_failures(device, now) >= MAX_FAILURES
     }
 
-    pub fn fail(&mut self, key: &str, now: Instant) {
-        self.failures.entry(key.into()).or_default().push_back(now);
+    pub fn fail(&mut self, device: &str, now: Instant) {
+        let failures = self.failures.entry(device.into()).or_default();
+        failures.push_back(now);
+        // Only the newest ones decide whether the device is limited.
+        while failures.len() > MAX_FAILURES {
+            failures.pop_front();
+        }
     }
 
     /// Starts a session for a device that just proved its passkey.
@@ -139,6 +192,7 @@ impl Unlock {
             key(&token),
             Session {
                 device: device.into(),
+                opened: now,
                 active: now,
                 sockets: 0,
             },
@@ -149,7 +203,7 @@ impl Unlock {
     fn purge(&mut self, now: Instant) {
         self.sessions.retain(|_, session| !session.expired(now));
         self.register.retain(|_, challenge| challenge.fresh(now));
-        self.login.retain(|challenge| challenge.fresh(now));
+        self.spent.retain(|_, expires| *expires > now);
     }
 
     fn session(&mut self, token: &str, now: Instant) -> Option<&mut Session> {
@@ -164,12 +218,13 @@ impl Unlock {
         Some(session.device.clone())
     }
 
-    /// Like `touch`, and keeps the session alive until `detach`.
-    pub fn attach(&mut self, token: &str, now: Instant) -> Option<String> {
+    /// Like `touch`, and keeps the session from going idle until `detach`.
+    /// Also returns when the session ends regardless.
+    pub fn attach(&mut self, token: &str, now: Instant) -> Option<(String, Instant)> {
         let session = self.session(token, now)?;
         session.active = now;
         session.sockets += 1;
-        Some(session.device.clone())
+        Some((session.device.clone(), session.opened + SESSION_LIFETIME))
     }
 
     pub fn detach(&mut self, token: &str, now: Instant) {
@@ -186,10 +241,12 @@ impl Unlock {
         self.failures.remove(device);
     }
 
+    /// Locks every phone and voids every outstanding challenge.
     pub fn clear(&mut self) {
         self.sessions.clear();
         self.register.clear();
-        self.login.clear();
+        self.spent.clear();
+        self.key = random_bytes();
     }
 
     #[cfg(test)]
@@ -221,15 +278,22 @@ mod tests {
     }
 
     #[test]
-    fn login_challenges_are_single_use_bounded_and_expire() {
-        let now = Instant::now();
+    fn login_challenges_are_signed_single_use_and_expire() {
         let mut unlock = Unlock::default();
+        let now = Instant::now();
         let first = unlock.issue_login(now);
         let second = unlock.issue_login(now);
+        assert_eq!(first.len(), LOGIN_CHALLENGE);
         assert!(unlock.take_login(&second, now));
         assert!(!unlock.take_login(&second, now), "reused");
-        assert!(!unlock.take_login(&[0; 32], now), "never issued");
-        assert!(!unlock.take_login(&first[..31], now));
+        assert!(
+            !unlock.take_login(&[0; LOGIN_CHALLENGE], now),
+            "never issued"
+        );
+        assert!(!unlock.take_login(&first[..LOGIN_CHALLENGE - 1], now));
+        let mut forged = first.clone();
+        forged[NONCE + ISSUED - 1] ^= 1;
+        assert!(!unlock.take_login(&forged, now), "time changed");
         let almost = now + CHALLENGE_LIFETIME - Duration::from_millis(1);
         assert!(unlock.take_login(&first, almost));
 
@@ -238,13 +302,30 @@ mod tests {
         // A registration challenge is no login challenge.
         let register = unlock.issue_register("a", now);
         assert!(!unlock.take_login(&register, now));
+        // Another run's challenge is not accepted.
+        let other = Unlock::default().issue_login(now);
+        assert!(!unlock.take_login(&other, now));
+        // Stopping voids outstanding challenges.
+        let before = unlock.issue_login(now);
+        unlock.clear();
+        assert!(!unlock.take_login(&before, now));
+    }
 
+    #[test]
+    fn any_number_of_login_challenges_stay_valid() {
+        let mut unlock = Unlock::default();
+        let now = Instant::now();
         let oldest = unlock.issue_login(now);
-        for _ in 0..MAX_LOGIN_CHALLENGES {
+        for _ in 0..1000 {
             unlock.issue_login(now);
         }
-        assert_eq!(unlock.login.len(), MAX_LOGIN_CHALLENGES);
-        assert!(!unlock.take_login(&oldest, now), "evicted");
+        assert!(unlock.take_login(&oldest, now));
+        // Answered ones are kept only until they would have expired anyway.
+        assert_eq!(unlock.spent.len(), 1);
+        let later = now + CHALLENGE_LIFETIME;
+        let fresh = unlock.issue_login(later);
+        assert!(unlock.take_login(&fresh, later));
+        assert_eq!(unlock.spent.len(), 1);
     }
 
     #[test]
@@ -298,18 +379,37 @@ mod tests {
     }
 
     #[test]
-    fn failures_are_limited() {
+    fn sessions_end_after_their_lifetime_even_in_use() {
+        let mut unlock = Unlock::default();
+        let now = Instant::now();
+        let session = unlock.open("a", now);
+        let (_, ends) = unlock.attach(&session, now).unwrap();
+        assert_eq!(ends, now + SESSION_LIFETIME);
+        let almost = now + SESSION_LIFETIME - Duration::from_secs(1);
+        assert!(unlock.touch(&session, almost).is_some());
+        assert!(unlock.touch(&session, now + SESSION_LIFETIME).is_none());
+    }
+
+    #[test]
+    fn failures_are_limited_per_device() {
         let now = Instant::now();
         let mut unlock = Unlock::default();
         for _ in 0..MAX_FAILURES - 1 {
-            unlock.fail(LOGIN, now);
+            unlock.fail("a", now);
         }
-        assert!(!unlock.limited(LOGIN, now));
-        unlock.fail(LOGIN, now + Duration::from_secs(60));
-        assert!(unlock.limited(LOGIN, now + Duration::from_secs(60)));
         assert!(!unlock.limited("a", now));
+        unlock.fail("a", now + Duration::from_secs(60));
+        assert!(unlock.limited("a", now + Duration::from_secs(60)));
+        assert!(!unlock.limited("b", now));
         // The oldest failures leave the window.
-        assert!(unlock.limited(LOGIN, now + FAILURE_WINDOW - Duration::from_secs(1)));
-        assert!(!unlock.limited(LOGIN, now + FAILURE_WINDOW));
+        assert!(unlock.limited("a", now + FAILURE_WINDOW - Duration::from_secs(1)));
+        assert!(!unlock.limited("a", now + FAILURE_WINDOW));
+        // Only the newest failures are kept.
+        for _ in 0..100 {
+            unlock.fail("b", now);
+        }
+        assert_eq!(unlock.failures["b"].len(), MAX_FAILURES);
+        unlock.forget("b");
+        assert!(!unlock.limited("b", now));
     }
 }

@@ -12,7 +12,7 @@ use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetL
 
 use super::{
     Device, Remote, StoredPasskey, now_ms,
-    unlock::{LOGIN, SESSION_IDLE},
+    unlock::SESSION_IDLE,
     webauthn::{self, Assertion, Credential, Failure, Party, Response},
 };
 
@@ -266,10 +266,14 @@ impl Remote {
             let credential = match verified {
                 Ok(credential) => credential,
                 Err(error) => {
-                    inner.unlock.fail(device, now);
+                    // Only the ticket holder gets this far.
+                    if matches!(error, PasskeyError::Failed(_)) {
+                        inner.unlock.fail(device, now);
+                    }
                     return Err(error);
                 }
             };
+            inner.unlock.forget(device);
             let pending = inner.pending.remove(index);
             inner.config.devices.push(Device {
                 id: pending.id.clone(),
@@ -316,16 +320,7 @@ impl Remote {
         let now = Instant::now();
         let unlocked = {
             let mut inner = self.lock();
-            let result = self.check_login(&mut inner, party, request, now);
-            let (index, sign_count) = match result {
-                Ok(found) => found,
-                Err(error) => {
-                    if error != PasskeyError::Limited {
-                        inner.unlock.fail(LOGIN, now);
-                    }
-                    return Err(error);
-                }
-            };
+            let (index, sign_count) = self.check_login(&mut inner, party, request, now)?;
             let entry = &mut inner.config.devices[index];
             if let Some(passkey) = &mut entry.passkey {
                 passkey.sign_count = sign_count;
@@ -344,6 +339,9 @@ impl Remote {
     }
 
     /// Returns the index of the device that logged in, and its new counter.
+    /// Only a bad signature or counter for a known credential counts as a
+    /// failure, and only against that credential, so nobody without the
+    /// credential id can lock its phone out.
     fn check_login(
         &self,
         inner: &mut super::Inner,
@@ -355,9 +353,6 @@ impl Remote {
         // The challenge is spent by this attempt whatever happens next.
         let answered = webauthn::client_challenge(&login.client_data_json)
             .filter(|challenge| inner.unlock.take_login(challenge, now));
-        if inner.unlock.limited(LOGIN, now) {
-            return Err(PasskeyError::Limited);
-        }
         let challenge = answered.ok_or(PasskeyError::Challenge)?;
         let mut found = None;
         for (index, device) in inner.config.devices.iter().enumerate() {
@@ -375,9 +370,19 @@ impl Remote {
             .passkey
             .as_ref()
             .ok_or(PasskeyError::UnknownCredential)?;
-        let sign_count = verify_login(party, &challenge, device, stored, request, &login)
-            .map_err(PasskeyError::Failed)?;
-        Ok((index, sign_count))
+        let id = device.id.clone();
+        if inner.unlock.limited(&id, now) {
+            return Err(PasskeyError::Limited);
+        }
+        match verify_login(party, &challenge, device, stored, request, &login) {
+            Ok(sign_count) => Ok((index, sign_count)),
+            Err(failure) => {
+                if matches!(failure, Failure::Signature | Failure::Counter) {
+                    inner.unlock.fail(&id, now);
+                }
+                Err(PasskeyError::Failed(failure))
+            }
+        }
     }
 
     /// Checks the session of an API request and counts it as use.
@@ -391,21 +396,21 @@ impl Remote {
         Some(device)
     }
 
-    /// Admits a WebSocket. The session stays alive while the connection does.
+    /// Admits a WebSocket. The session does not go idle while the connection
+    /// is open, but still ends at its lifetime.
     pub(super) fn connect(self: &Arc<Self>, session: &str) -> Option<Connection> {
         self.sweep();
-        let first = {
+        let (device, ends, first) = {
             let mut inner = self.lock();
-            let device = inner.unlock.attach(session, Instant::now())?;
+            let (device, ends) = inner.unlock.attach(session, Instant::now())?;
             if !inner.config.devices.iter().any(|known| known.id == device) {
                 inner.unlock.detach(session, Instant::now());
                 return None;
             }
             let count = inner.connections.entry(device.clone()).or_default();
             *count += 1;
-            (device, *count == 1)
+            (device, ends, *count == 1)
         };
-        let (device, first) = first;
         self.seen(&device);
         if first {
             self.notify_status();
@@ -414,6 +419,7 @@ impl Remote {
             remote: self.clone(),
             device,
             session: session.into(),
+            ends: ends.into(),
         })
     }
 }
@@ -423,16 +429,30 @@ pub struct Connection {
     remote: Arc<Remote>,
     pub device: String,
     session: String,
+    /// When the session ends even if the phone stays active.
+    pub ends: tokio::time::Instant,
 }
 
 impl Connection {
     /// The phone did something, which also counts as use of the device.
-    pub fn activity(&self) {
-        self.remote
-            .lock()
-            .unlock
-            .touch(&self.session, Instant::now());
-        self.remote.seen(&self.device);
+    /// Returns false when the session no longer exists.
+    pub fn activity(&self) -> bool {
+        let live = {
+            let mut inner = self.remote.lock();
+            inner
+                .unlock
+                .touch(&self.session, Instant::now())
+                .is_some_and(|device| device == self.device)
+                && inner
+                    .config
+                    .devices
+                    .iter()
+                    .any(|known| known.id == self.device)
+        };
+        if live {
+            self.remote.seen(&self.device);
+        }
+        live
     }
 }
 

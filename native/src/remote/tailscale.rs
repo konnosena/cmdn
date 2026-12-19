@@ -130,13 +130,17 @@ pub fn parse_status(json: &[u8]) -> Result<Node, Problem> {
     Ok(Node { host, login })
 }
 
+/// The installed CLI first, so that a tailscale.exe earlier on PATH is not
+/// preferred to it.
 pub fn cli() -> Option<PathBuf> {
-    crate::terminal::find_on_path("tailscale.exe").or_else(|| {
-        let path = PathBuf::from(env::var_os("ProgramFiles")?)
-            .join("Tailscale")
-            .join("tailscale.exe");
-        path.is_file().then_some(path)
-    })
+    env::var_os("ProgramFiles")
+        .map(|folder| {
+            PathBuf::from(folder)
+                .join("Tailscale")
+                .join("tailscale.exe")
+        })
+        .filter(|path| path.is_file())
+        .or_else(|| crate::terminal::find_on_path("tailscale.exe"))
 }
 
 fn missing() -> Problem {
@@ -199,6 +203,15 @@ pub struct Serve {
 }
 
 impl Serve {
+    /// A `Serve` without a process, for tests of what happens while running.
+    #[cfg(test)]
+    pub fn detached() -> Self {
+        Self {
+            job: Job::new().unwrap(),
+            stopping: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
         unsafe { TerminateJobObject(self.job.0, 0) };

@@ -552,12 +552,68 @@ fn discoverable_login_finds_the_device() {
     );
 }
 
+/// Adds a second registered phone and returns its passkey.
+fn second_phone(paired: &Paired) -> (String, Authenticator) {
+    let pairing = auth::Pairing::new(Instant::now());
+    let code = pairing.code().to_string();
+    paired.remote.lock().pairing = Some(pairing);
+    let (ticket, id, _) = paired.remote.pair(&code, "other").unwrap();
+    let authenticator = Authenticator::new();
+    let device = paired.remote.ticket_device(&ticket).unwrap();
+    let options = paired.remote.register_options(&device, &PARTY).unwrap();
+    paired
+        .remote
+        .register_passkey(&device, &PARTY, &registration(&authenticator, &options))
+        .unwrap();
+    (id, authenticator)
+}
+
 #[test]
-fn failed_logins_are_rate_limited_globally() {
+fn failed_logins_are_limited_per_credential() {
     let paired = paired();
     let remote = &paired.remote;
     let mut authenticator = Authenticator::new();
     register(&paired, &authenticator);
+    let (other, mut other_authenticator) = second_phone(&paired);
+    // Garbage, unknown passkeys and missing challenges never count.
+    for _ in 0..20 {
+        let options = remote.login_options(&PARTY);
+        assert_eq!(
+            remote.login(
+                &PARTY,
+                &assertion(&mut Authenticator::new(), &options, Some(&paired.id))
+            ),
+            Err(PasskeyError::UnknownCredential)
+        );
+        let garbage: LoginRequest = serde_json::from_value(json!({
+            "id": "x", "rawId": "!", "type": "public-key",
+            "response": {
+                "clientDataJSON": "!", "authenticatorData": "", "signature": "",
+                "userHandle": b64(paired.id.as_bytes()),
+            },
+        }))
+        .unwrap();
+        assert_eq!(
+            remote.login(&PARTY, &garbage),
+            Err(PasskeyError::Failed(webauthn::Failure::Malformed))
+        );
+        let forged = json!({ "publicKey": { "challenge": b64(&[0; unlock::LOGIN_CHALLENGE]) } });
+        assert_eq!(
+            remote.login(
+                &PARTY,
+                &assertion(&mut authenticator, &forged, Some(&paired.id))
+            ),
+            Err(PasskeyError::Challenge)
+        );
+    }
+    let options = remote.login_options(&PARTY);
+    let fine = remote.login(
+        &PARTY,
+        &assertion(&mut authenticator, &options, Some(&paired.id)),
+    );
+    assert!(fine.is_ok(), "{fine:?}");
+
+    // Bad signatures for one credential limit only that credential.
     let mut impostor = Authenticator::new();
     impostor.id = authenticator.id.clone();
     for _ in 0..10 {
@@ -578,8 +634,17 @@ fn failed_logins_are_rate_limited_globally() {
         ),
         Err(PasskeyError::Limited)
     );
+    let options = remote.login_options(&PARTY);
+    assert!(
+        remote
+            .login(
+                &PARTY,
+                &assertion(&mut other_authenticator, &options, Some(&other))
+            )
+            .is_ok()
+    );
     // The limited attempt spent its challenge too.
-    remote.lock().unlock = unlock::Unlock::default();
+    remote.lock().unlock.forget(&paired.id);
     assert_eq!(
         remote.login(
             &PARTY,
@@ -601,36 +666,42 @@ fn polling_options_locks_no_one_out() {
     let session = register(&paired, &authenticator).session;
     let seen = remote.lock().config.devices[0].last_seen;
     remote.lock().config.devices[0].last_seen = seen - 5 * DAY;
-    // The lock screen refreshes too, far beyond the outstanding cap.
+    // The lock screen refreshes too, and anyone can ask for options: none
+    // of them pushes out the phone's own challenge.
     let early = remote.login_options(&PARTY);
-    for _ in 0..100 {
+    for _ in 0..1000 {
         remote.login_options(&PARTY);
     }
     assert_eq!(remote.lock().config.devices[0].last_seen, seen - 5 * DAY);
-    assert_eq!(
-        remote.login(
-            &PARTY,
-            &assertion(&mut authenticator, &early, Some(&paired.id))
-        ),
-        Err(PasskeyError::Challenge),
-        "evicted"
-    );
-    let options = remote.login_options(&PARTY);
     assert!(
         remote
             .login(
                 &PARTY,
-                &assertion(&mut authenticator, &options, Some(&paired.id))
+                &assertion(&mut authenticator, &early, Some(&paired.id))
             )
             .is_ok()
     );
     assert!(remote.unlocked(Some(&session)).is_some());
 }
 
+/// Marks the remote as running without starting anything.
+fn pretend_running(remote: &Remote) {
+    remote.lock().running = Some(Running {
+        generation: 1,
+        node: Node {
+            host: RP_ID.into(),
+            login: "me@example.com".into(),
+        },
+        shutdown: Arc::new(Notify::new()),
+        serve: tailscale::Serve::detached(),
+    });
+}
+
 #[test]
 fn open_sockets_are_reported() {
     let paired = paired();
     let remote = &paired.remote;
+    pretend_running(remote);
     let session = register(&paired, &Authenticator::new()).session;
     let connected = || remote.status().devices[0].connected;
     let emitted = || *paired.statuses.lock().unwrap();
@@ -644,12 +715,71 @@ fn open_sockets_are_reported() {
     assert_eq!(emitted(), before + 1);
     drop(first);
     assert!(connected());
-    second.activity();
+    assert!(second.activity());
     drop(second);
     assert!(!connected());
     assert_eq!(emitted(), before + 2);
     // The session outlives the sockets until it is idle.
     assert_eq!(remote.unlocked(Some(&session)), Some(paired.id.clone()));
+}
+
+#[test]
+fn revoking_ends_sessions_even_if_saving_fails() {
+    let paired = paired();
+    let remote = &paired.remote;
+    pretend_running(remote);
+    let session = register(&paired, &Authenticator::new()).session;
+    let connection = remote.connect(&session).unwrap();
+    let mut revoked = remote.broadcast.subscribe();
+    // The profile folder becomes a file, so nothing can be saved.
+    let profile = remote.profile.clone();
+    fs::remove_dir_all(&profile).unwrap();
+    fs::write(&profile, "").unwrap();
+    assert!(remote.revoke(&paired.id).is_err());
+    assert!(matches!(revoked.try_recv(), Ok(Broadcast::Revoked(id, _)) if id == paired.id));
+    assert_eq!(remote.unlocked(Some(&session)), None);
+    assert!(!connection.activity());
+    assert!(remote.status().devices.is_empty());
+    fs::remove_file(&profile).unwrap();
+}
+
+#[test]
+fn stopping_forgets_pending_phones_and_connections() {
+    let paired = paired();
+    let remote = &paired.remote;
+    pretend_running(remote);
+    let session = register(&paired, &Authenticator::new()).session;
+    let connection = remote.connect(&session).unwrap();
+    let pairing = auth::Pairing::new(Instant::now());
+    let code = pairing.code().to_string();
+    remote.lock().pairing = Some(pairing);
+    let (ticket, ..) = remote.pair(&code, "later").unwrap();
+    let status = remote.status();
+    assert_eq!(status.devices.len(), 2);
+    assert!(status.devices[0].connected && !status.devices[0].pending);
+    assert!(status.devices[1].pending && status.devices[1].last_seen.is_none());
+    let json = serde_json::to_value(&status.devices[1]).unwrap();
+    assert_eq!(json["pending"], true);
+    assert_eq!(json["lastSeen"], Value::Null);
+
+    remote.stop();
+    // The socket has not closed yet, but the phone is no longer connected.
+    let status = remote.status();
+    assert_eq!(status.devices.len(), 1);
+    assert!(!status.devices[0].connected);
+    assert_eq!(remote.ticket_device(&ticket), None);
+    assert!(!connection.activity());
+}
+
+#[test]
+fn device_names_lose_control_and_format_characters() {
+    assert_eq!(device_name("  Pixel 9  "), "Pixel 9");
+    assert_eq!(device_name("a\u{202E}b\u{200B}c\nd\u{7}e\u{FEFF}"), "abcde");
+    assert_eq!(device_name("\u{E0041}\u{2066}x\u{2069}"), "x");
+    assert_eq!(device_name("\u{200B} \u{0}"), "スマホ");
+    assert_eq!(device_name(""), "スマホ");
+    assert_eq!(device_name(&"あ".repeat(100)).chars().count(), MAX_NAME);
+    assert_eq!(device_name("<Pixel> & 9"), "<Pixel> & 9");
 }
 
 /// Publishes a cmd terminal through `tailscale serve` for an outside client to
