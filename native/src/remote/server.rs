@@ -18,22 +18,45 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast::error::RecvError, mpsc};
 
-use super::{Broadcast, Remote, assets, auth::PairError, push, tailscale::HTTPS_PORT};
+use super::{
+    Broadcast, Remote, assets,
+    auth::PairError,
+    passkey::{self, Connection, Denied, LoginRequest, PasskeyError, RegistrationRequest},
+    push,
+    tailscale::HTTPS_PORT,
+    webauthn::Party,
+};
 use crate::{
     clipboard,
     terminal::{Owner, PaneEvent, Shell, Size},
 };
 
 const MAX_UPLOAD: usize = 20 << 20;
+const MAX_PASSKEY: usize = 64 << 10;
 const MAX_MESSAGE: usize = 1 << 20;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const PANE_QUEUE: usize = 256;
+/// Pair again.
 const CLOSE_UNAUTHORIZED: u16 = 4401;
+/// Unlock again.
+const CLOSE_LOCKED: u16 = 4403;
+const SESSION_HEADER: &str = "x-cmdn-session";
 
 struct Gate {
     host: String,
     origin: String,
     login: String,
+    /// The WebAuthn RP ID: the host name without the port.
+    rp_id: String,
+}
+
+impl Gate {
+    fn party(&self) -> Party<'_> {
+        Party {
+            id: &self.rp_id,
+            origin: &self.origin,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -50,10 +73,22 @@ pub(super) fn router(remote: Arc<Remote>, node: &super::Node) -> Router {
             origin: format!("https://{host}"),
             host,
             login: node.login.clone(),
+            rp_id: node.host.clone(),
         }),
     };
+    let passkey_limit = DefaultBodyLimit::max(MAX_PASSKEY);
     Router::new()
         .route("/api/pair", post(pair))
+        .route(
+            "/api/passkey/register/options",
+            post(register_options).layer(passkey_limit),
+        )
+        .route("/api/passkey/register", post(register).layer(passkey_limit))
+        .route(
+            "/api/passkey/login/options",
+            post(login_options).layer(passkey_limit),
+        )
+        .route("/api/passkey/login", post(login).layer(passkey_limit))
         .route("/api/vapid", get(vapid))
         .route("/api/push", post(subscribe).delete(unsubscribe))
         .route(
@@ -90,13 +125,138 @@ fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 
-fn device(app: &App, headers: &HeaderMap) -> Result<String, Response> {
+fn unpaired() -> Response {
+    error(StatusCode::UNAUTHORIZED, "このスマホは登録されていません。")
+}
+
+fn locked() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "ロックを解除してください。", "reauth": true })),
+    )
+        .into_response()
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .and_then(|token| app.remote.authenticate(token.trim()))
-        .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "このスマホは登録されていません。"))
+        .map(str::trim)
+}
+
+/// The paired device of a request, by its token alone.
+fn device(app: &App, headers: &HeaderMap) -> Result<String, Response> {
+    bearer(headers)
+        .and_then(|token| app.remote.token_device(token))
+        .ok_or_else(unpaired)
+}
+
+/// The device of a request that also carries a live session.
+fn unlocked(app: &App, headers: &HeaderMap) -> Result<String, Response> {
+    let token = bearer(headers).ok_or_else(unpaired)?;
+    let session = headers
+        .get(SESSION_HEADER)
+        .and_then(|value| value.to_str().ok());
+    app.remote
+        .unlocked(token, session)
+        .map_err(|denied| match denied {
+            Denied::Token => unpaired(),
+            Denied::Session => locked(),
+        })
+}
+
+fn passkey_error(failure: PasskeyError) -> Response {
+    match failure {
+        PasskeyError::Unpaired => unpaired(),
+        PasskeyError::Exists => error(
+            StatusCode::CONFLICT,
+            "このスマホのパスキーはすでに登録されています。",
+        ),
+        PasskeyError::Missing => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "このスマホのパスキーがまだ登録されていません。",
+                "needsPasskey": true,
+            })),
+        )
+            .into_response(),
+        PasskeyError::Limited => error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "失敗が続いたため、しばらく待ってからお試しください。",
+        ),
+        PasskeyError::Challenge => error(
+            StatusCode::BAD_REQUEST,
+            "時間が経ちすぎました。もう一度お試しください。",
+        ),
+        PasskeyError::Failed(_) => {
+            error(StatusCode::BAD_REQUEST, "パスキーを確認できませんでした。")
+        }
+    }
+}
+
+fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Response> {
+    serde_json::from_slice(body).map_err(|_| {
+        error(
+            StatusCode::BAD_REQUEST,
+            "パスキーの応答を読み取れませんでした。",
+        )
+    })
+}
+
+async fn register_options(State(app): State<App>, headers: HeaderMap) -> Response {
+    let device = match device(&app, &headers) {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
+    match app.remote.register_options(&device, &app.gate.party()) {
+        Ok(options) => Json(options).into_response(),
+        Err(failure) => passkey_error(failure),
+    }
+}
+
+async fn register(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    let device = match device(&app, &headers) {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
+    let request: RegistrationRequest = match parse(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    match app
+        .remote
+        .register_passkey(&device, &app.gate.party(), &request)
+    {
+        Ok(session) => Json(passkey::unlocked(session)).into_response(),
+        Err(failure) => passkey_error(failure),
+    }
+}
+
+async fn login_options(State(app): State<App>, headers: HeaderMap) -> Response {
+    let device = match device(&app, &headers) {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
+    match app.remote.login_options(&device, &app.gate.party()) {
+        Ok(options) => Json(options).into_response(),
+        Err(failure) => passkey_error(failure),
+    }
+}
+
+async fn login(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    let device = match device(&app, &headers) {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
+    let request: LoginRequest = match parse(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    match app.remote.login(&device, &app.gate.party(), &request) {
+        Ok(session) => Json(passkey::unlocked(session)).into_response(),
+        Err(failure) => passkey_error(failure),
+    }
 }
 
 #[derive(Deserialize)]
@@ -120,7 +280,7 @@ async fn pair(State(app): State<App>, Json(request): Json<PairRequest>) -> Respo
 }
 
 async fn vapid(State(app): State<App>, headers: HeaderMap) -> Response {
-    if let Err(response) = device(&app, &headers) {
+    if let Err(response) = unlocked(&app, &headers) {
         return response;
     }
     Json(json!({ "publicKey": app.remote.vapid_public_key() })).into_response()
@@ -132,7 +292,7 @@ struct SubscribeRequest {
 }
 
 async fn subscribe(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
-    let id = match device(&app, &headers) {
+    let id = match unlocked(&app, &headers) {
         Ok(id) => id,
         Err(response) => return response,
     };
@@ -153,7 +313,7 @@ async fn subscribe(State(app): State<App>, headers: HeaderMap, body: Bytes) -> R
 }
 
 async fn unsubscribe(State(app): State<App>, headers: HeaderMap) -> Response {
-    match device(&app, &headers) {
+    match unlocked(&app, &headers) {
         Ok(id) => {
             app.remote.set_push(&id, None);
             Json(json!({})).into_response()
@@ -175,7 +335,7 @@ fn image_extension(content_type: &str) -> Option<&'static str> {
 }
 
 async fn upload(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
-    if let Err(response) = device(&app, &headers) {
+    if let Err(response) = unlocked(&app, &headers) {
         return response;
     }
     let Some(extension) = headers
@@ -302,24 +462,34 @@ fn close(code: u16, reason: &'static str) -> Message {
     }))
 }
 
-async fn first_frame(remote: &Remote, socket: &mut WebSocket) -> Option<String> {
+/// Reads the `auth` frame and admits the socket.
+async fn first_frame(remote: &Arc<Remote>, socket: &mut WebSocket) -> Result<Connection, Denied> {
     #[derive(Deserialize)]
     struct Auth {
         r#type: String,
         token: String,
+        #[serde(default)]
+        session: Option<String>,
     }
     let message = tokio::time::timeout(AUTH_TIMEOUT, socket.recv())
         .await
-        .ok()??
-        .ok()?;
-    let Message::Text(message) = message else {
-        return None;
+        .ok()
+        .flatten()
+        .and_then(Result::ok);
+    let Some(Message::Text(message)) = message else {
+        return Err(Denied::Token);
     };
-    let auth: Auth = serde_json::from_str(&message).ok()?;
+    let auth: Auth = serde_json::from_str(&message).map_err(|_| Denied::Token)?;
     if auth.r#type != "auth" {
-        return None;
+        return Err(Denied::Token);
     }
-    remote.authenticate(&auth.token)
+    match auth.session {
+        Some(session) => remote.connect(&auth.token, &session),
+        None => match remote.token_device(&auth.token) {
+            Some(_) => Err(Denied::Session),
+            None => Err(Denied::Token),
+        },
+    }
 }
 
 async fn next_event(attachment: &mut Option<Attachment>) -> Option<PaneEvent> {
@@ -422,15 +592,30 @@ async fn handle(
 async fn session(remote: Arc<Remote>, mut socket: WebSocket) {
     // Subscribe first so that a revocation during authentication is not missed.
     let mut broadcasts = remote.broadcast.subscribe();
-    let Some(device) = first_frame(&remote, &mut socket).await else {
-        let _ = socket
-            .send(text(
-                json!({ "type": "error", "message": "認証に失敗しました。" }),
-            ))
-            .await;
-        let _ = socket.send(close(CLOSE_UNAUTHORIZED, "unauthorized")).await;
-        return;
+    let connection = match first_frame(&remote, &mut socket).await {
+        Ok(connection) => connection,
+        Err(Denied::Token) => {
+            let _ = socket
+                .send(text(
+                    json!({ "type": "error", "message": "このスマホは登録されていません。" }),
+                ))
+                .await;
+            let _ = socket.send(close(CLOSE_UNAUTHORIZED, "unauthorized")).await;
+            return;
+        }
+        Err(Denied::Session) => {
+            let _ = socket
+                .send(text(json!({
+                    "type": "error",
+                    "message": "ロックを解除してください。",
+                    "reauth": true,
+                })))
+                .await;
+            let _ = socket.send(close(CLOSE_LOCKED, "locked")).await;
+            return;
+        }
     };
+    let device = connection.device.clone();
     let mut attachment: Option<Attachment> = None;
     if socket
         .send(Message::Text(remote.state_message().as_ref().into()))
@@ -443,6 +628,7 @@ async fn session(remote: Arc<Remote>, mut socket: WebSocket) {
         let result = tokio::select! {
             message = socket.recv() => match message {
                 Some(Ok(Message::Text(message))) => {
+                    connection.activity();
                     handle(&remote, &mut socket, &mut attachment, &message).await
                 }
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
@@ -452,16 +638,21 @@ async fn session(remote: Arc<Remote>, mut socket: WebSocket) {
                 Ok(Broadcast::State(state)) => {
                     socket.send(Message::Text(state.as_ref().into())).await
                 }
-                Ok(Broadcast::Revoked(id)) if id == device => {
+                Ok(Broadcast::Revoked(id, message)) if id == device => {
                     let _ = socket
-                        .send(text(json!({ "type": "error", "message": "このスマホの登録は削除されました。" })))
+                        .send(text(json!({ "type": "error", "message": message })))
                         .await;
                     let _ = socket.send(close(CLOSE_UNAUTHORIZED, "revoked")).await;
                     break;
                 }
-                Ok(Broadcast::Revoked(_)) => Ok(()),
+                Ok(Broadcast::Revoked(..)) => Ok(()),
                 Ok(Broadcast::Shutdown) | Err(RecvError::Closed) => {
                     let _ = socket.send(close(1001, "stopped")).await;
+                    break;
+                }
+                // A missed revocation must still close the socket.
+                Err(RecvError::Lagged(_)) if !remote.has_device(&device) => {
+                    let _ = socket.send(close(CLOSE_UNAUTHORIZED, "revoked")).await;
                     break;
                 }
                 Err(RecvError::Lagged(_)) => {
@@ -499,4 +690,5 @@ async fn session(remote: Arc<Remote>, mut socket: WebSocket) {
         }
     }
     detach(&remote, &mut attachment);
+    drop(connection);
 }

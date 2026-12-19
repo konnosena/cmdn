@@ -3,9 +3,12 @@
 
 mod assets;
 mod auth;
+mod passkey;
 mod push;
 mod server;
 mod tailscale;
+mod unlock;
+mod webauthn;
 
 use std::{
     collections::HashMap,
@@ -13,7 +16,7 @@ use std::{
     io::Write,
     net::Ipv4Addr,
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -31,6 +34,7 @@ use crate::{
 use auth::{PairError, Pairing};
 use push::Vapid;
 use tailscale::{HTTPS_PORT, Node, Serve, TailscaleState};
+use unlock::Unlock;
 
 pub const PORT: u16 = 47823;
 const CONFIG_FILE: &str = "remote.json";
@@ -40,6 +44,10 @@ const PUSH_INTERVAL: Duration = Duration::from_secs(10);
 const SEEN_INTERVAL: u64 = 60_000;
 const RETRY_FIRST: Duration = Duration::from_secs(5);
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
+const DAY: u64 = 24 * 60 * 60 * 1000;
+const DEFAULT_EXPIRY: Option<u32> = Some(30);
+const EXPIRY_CHOICES: [u32; 3] = [7, 30, 90];
+const SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// How long to wait before starting again after attempt number `attempt`
 /// failed, or `None` when starting again is not wanted.
@@ -61,16 +69,36 @@ fn retry_delay(
 }
 
 pub type Emit = Arc<dyn Fn(&str, Value) + Send + Sync>;
+/// Shows a Windows notification with this text.
+pub type Toast = Arc<dyn Fn(String) + Send + Sync>;
 
-#[derive(Default, Serialize, Deserialize)]
+fn default_expiry() -> Option<u32> {
+    DEFAULT_EXPIRY
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Config {
     #[serde(default)]
     enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vapid: Option<String>,
+    /// Days without use after which a device is removed; `None` keeps it.
+    #[serde(default = "default_expiry")]
+    expiry_days: Option<u32>,
     #[serde(default)]
     devices: Vec<Device>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            vapid: None,
+            expiry_days: DEFAULT_EXPIRY,
+            devices: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -83,6 +111,27 @@ struct Device {
     last_seen: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     push_subscription: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    passkey: Option<StoredPasskey>,
+}
+
+impl Device {
+    fn expires_at(&self, days: Option<u32>) -> Option<u64> {
+        days.map(|days| self.last_seen.saturating_add(u64::from(days) * DAY))
+    }
+
+    fn expired(&self, days: Option<u32>, now: u64) -> bool {
+        self.expires_at(days).is_some_and(|expires| now > expires)
+    }
+}
+
+/// The device's passkey; binary fields are base64url.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredPasskey {
+    id: String,
+    public_key: String,
+    sign_count: u32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -93,6 +142,7 @@ pub struct RemoteStatus {
     url: Option<String>,
     error: Option<String>,
     tailscale: TailscaleState,
+    expiry_days: Option<u32>,
     devices: Vec<DeviceStatus>,
 }
 
@@ -105,6 +155,11 @@ pub struct DeviceStatus {
     created: u64,
     last_seen: u64,
     push: bool,
+    /// An unlocked WebSocket from this device is open.
+    connected: bool,
+    passkey: bool,
+    /// Milliseconds since the Unix epoch, or `None` without a limit.
+    expires_at: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -120,7 +175,8 @@ pub struct PairingCode {
 #[derive(Clone)]
 enum Broadcast {
     State(Arc<str>),
-    Revoked(String),
+    /// A device was removed; its sockets close with this message.
+    Revoked(String, &'static str),
     Shutdown,
 }
 
@@ -153,6 +209,9 @@ struct Inner {
     closing: bool,
     /// Output of a `tailscale serve` that ended before its start finished.
     exited: Option<(u64, String)>,
+    unlock: Unlock,
+    /// Open unlocked WebSockets per device.
+    connections: HashMap<String, usize>,
 }
 
 impl Inner {
@@ -180,6 +239,7 @@ pub struct Remote {
     inner: Mutex<Inner>,
     broadcast: broadcast::Sender<Broadcast>,
     lifecycle: tokio::sync::Mutex<()>,
+    toast: OnceLock<Toast>,
 }
 
 fn now_ms() -> u64 {
@@ -211,10 +271,17 @@ impl Remote {
                 retrying: false,
                 closing: false,
                 exited: None,
+                unlock: Unlock::default(),
+                connections: HashMap::new(),
             }),
             broadcast: broadcast::channel(64).0,
             lifecycle: tokio::sync::Mutex::new(()),
+            toast: OnceLock::new(),
         })
+    }
+
+    pub fn set_toast(&self, toast: Toast) {
+        let _ = self.toast.set(toast);
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -241,6 +308,7 @@ impl Remote {
             url: inner.running.as_ref().map(Running::url),
             error: inner.error.clone(),
             tailscale: inner.tailscale,
+            expiry_days: inner.config.expiry_days,
             devices: inner
                 .config
                 .devices
@@ -251,6 +319,9 @@ impl Remote {
                     created: device.created,
                     last_seen: device.last_seen,
                     push: device.push_subscription.is_some(),
+                    connected: inner.connections.contains_key(&device.id),
+                    passkey: device.passkey.is_some(),
+                    expires_at: device.expires_at(inner.config.expiry_days),
                 })
                 .collect(),
         }
@@ -264,6 +335,7 @@ impl Remote {
 
     /// The status, with Tailscale checked again while the feature is not running.
     pub async fn refresh_status(&self) -> RemoteStatus {
+        self.sweep();
         if self.lock().running.is_none() {
             let state = tokio::task::spawn_blocking(tailscale::probe)
                 .await
@@ -300,6 +372,56 @@ impl Remote {
         }
         self.notify_status();
         Ok(self.status())
+    }
+
+    pub fn set_expiry(&self, days: Option<u32>) -> Result<RemoteStatus, String> {
+        if days.is_some_and(|days| !EXPIRY_CHOICES.contains(&days)) {
+            return Err("登録の期限は 7 日、30 日、90 日、無期限のいずれかです。".into());
+        }
+        {
+            let mut inner = self.lock();
+            inner.config.expiry_days = days;
+            self.save(&inner.config)?;
+        }
+        self.sweep();
+        self.notify_status();
+        Ok(self.status())
+    }
+
+    /// Removes devices that were not used within the expiry period, closing
+    /// their sockets.
+    fn sweep(&self) {
+        let now = now_ms();
+        let expired: Vec<String> = {
+            let mut inner = self.lock();
+            let days = inner.config.expiry_days;
+            let expired: Vec<String> = inner
+                .config
+                .devices
+                .iter()
+                .filter(|device| device.expired(days, now))
+                .map(|device| device.id.clone())
+                .collect();
+            if expired.is_empty() {
+                return;
+            }
+            inner
+                .config
+                .devices
+                .retain(|device| !expired.contains(&device.id));
+            for id in &expired {
+                inner.unlock.forget(id);
+            }
+            let _ = self.save(&inner.config);
+            expired
+        };
+        for id in expired {
+            let _ = self.broadcast.send(Broadcast::Revoked(
+                id,
+                "このスマホの登録は期限切れになりました。",
+            ));
+        }
+        self.notify_status();
     }
 
     /// Records why the feature is not running, and reports it if that changed.
@@ -374,6 +496,7 @@ impl Remote {
                 return Ok(());
             }
         }
+        self.sweep();
         let (cli, node) = match tokio::task::spawn_blocking(tailscale::probe).await {
             Ok(Ok(found)) => found,
             Ok(Err(problem)) => return Err((problem.state, problem.message)),
@@ -445,6 +568,7 @@ impl Remote {
         };
         match abandoned {
             None => {
+                self.sweep_hourly(generation);
                 self.notify_status();
                 Ok(())
             }
@@ -454,6 +578,27 @@ impl Remote {
                 ended.map_or(Ok(()), |message| Err((TailscaleState::Running, message)))
             }
         }
+    }
+
+    fn sweep_hourly(self: &Arc<Self>, generation: u64) {
+        let remote = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(SWEEP_INTERVAL).await;
+                let Some(remote) = remote.upgrade() else {
+                    return;
+                };
+                if remote
+                    .lock()
+                    .running
+                    .as_ref()
+                    .is_none_or(|running| running.generation != generation)
+                {
+                    return;
+                }
+                remote.sweep();
+            }
+        });
     }
 
     fn halt(&self, running: Running) {
@@ -466,6 +611,7 @@ impl Remote {
         let running = {
             let mut inner = self.lock();
             inner.pairing = None;
+            inner.unlock.clear();
             inner.running.take()
         };
         if let Some(running) = running {
@@ -494,6 +640,7 @@ impl Remote {
                 return;
             }
             inner.pairing = None;
+            inner.unlock.clear();
             inner.error = Some(serve_ended(&output));
             inner.running.take()
         };
@@ -526,9 +673,13 @@ impl Remote {
         {
             let mut inner = self.lock();
             inner.config.devices.retain(|device| device.id != id);
+            inner.unlock.forget(id);
             self.save(&inner.config)?;
         }
-        let _ = self.broadcast.send(Broadcast::Revoked(id.into()));
+        let _ = self.broadcast.send(Broadcast::Revoked(
+            id.into(),
+            "このスマホの登録は削除されました。",
+        ));
         self.notify_status();
         Ok(self.status())
     }
@@ -665,9 +816,11 @@ impl Remote {
         self.notify_status();
     }
 
-    /// Returns the device that owns `token`.
-    fn authenticate(&self, token: &str) -> Option<String> {
-        let mut inner = self.lock();
+    /// Returns the device that owns `token`, after removing expired devices.
+    /// A token alone does not count as use.
+    fn token_device(&self, token: &str) -> Option<String> {
+        self.sweep();
+        let inner = self.lock();
         let index = auth::find_token(
             token,
             inner
@@ -676,16 +829,37 @@ impl Remote {
                 .iter()
                 .map(|device| device.token_hash.as_str()),
         )?;
+        Some(inner.config.devices[index].id.clone())
+    }
+
+    fn has_device(&self, id: &str) -> bool {
+        self.lock()
+            .config
+            .devices
+            .iter()
+            .any(|device| device.id == id)
+    }
+
+    /// Records that the device was used, saving at most once a minute.
+    fn seen(&self, id: &str) {
         let now = now_ms();
-        let device = &mut inner.config.devices[index];
-        let id = device.id.clone();
-        if now.saturating_sub(device.last_seen) >= SEEN_INTERVAL {
+        {
+            let mut inner = self.lock();
+            let Some(device) = inner
+                .config
+                .devices
+                .iter_mut()
+                .find(|device| device.id == id)
+            else {
+                return;
+            };
+            if now.saturating_sub(device.last_seen) < SEEN_INTERVAL {
+                return;
+            }
             device.last_seen = now;
             let _ = self.save(&inner.config);
-            drop(inner);
-            self.notify_status();
         }
-        Some(id)
+        self.notify_status();
     }
 
     /// Registers a phone that knows the pairing code, and returns its token.
@@ -709,11 +883,17 @@ impl Remote {
                 created: now,
                 last_seen: now,
                 push_subscription: None,
+                passkey: None,
             });
             let _ = self.save(&inner.config);
             (token, id, name)
         };
         self.notify_status();
+        if let Some(toast) = self.toast.get().cloned() {
+            let body = format!("新しいスマホ「{name}」を登録しました");
+            // A notification problem must never hold up pairing.
+            thread::spawn(move || toast(body));
+        }
         Ok((token, id, name))
     }
 
@@ -862,6 +1042,14 @@ pub fn remote_revoke_device(
     id: String,
 ) -> Result<RemoteStatus, String> {
     workspace.remote.revoke(&id)
+}
+
+#[tauri::command]
+pub fn remote_set_expiry(
+    workspace: State<'_, Workspace>,
+    days: Option<u32>,
+) -> Result<RemoteStatus, String> {
+    workspace.remote.set_expiry(days)
 }
 
 #[tauri::command]

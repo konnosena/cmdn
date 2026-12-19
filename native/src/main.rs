@@ -4,6 +4,7 @@ mod appearance;
 mod clipboard;
 mod elevated;
 mod folders;
+mod notification;
 mod remote;
 mod terminal;
 mod update;
@@ -460,6 +461,7 @@ fn main() {
                 show_window(app);
             }
         }))
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let system = PathBuf::from(env::var_os("SystemRoot").ok_or("Missing SystemRoot")?)
                 .join("System32");
@@ -485,6 +487,11 @@ fn main() {
             );
             let listener = remote.clone();
             terminals.set_listener(Arc::new(move |event| listener.on_terminal_event(event)));
+            let toaster = app.handle().clone();
+            let folder = profile.clone();
+            remote.set_toast(Arc::new(move |body| {
+                notification::show(&toaster, &folder, body)
+            }));
             remote.start_if_enabled();
             app.manage(Workspace {
                 profile,
@@ -565,6 +572,7 @@ fn main() {
             remote_set_enabled,
             remote_pairing_code,
             remote_revoke_device,
+            remote_set_expiry,
             remote_publish,
             clipboard::paste_clipboard,
             write_clipboard,

@@ -10,7 +10,9 @@ tauri-build = "2"
 arboard = { version = "3", default-features = false }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws", "query"] }
 base64ct = { version = "1", features = ["alloc"] }
+ciborium = "0.2"
 getrandom = "0.3"
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 png = "0.18"
 portable-pty = "0.9"
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }
@@ -20,6 +22,7 @@ sha2 = "0.10"
 subtle = "2"
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-notification = "2"
 tauri-plugin-single-instance = "2"
 tempfile = "3"
 tokio = { version = "1", features = ["net", "sync", "time", "macros", "rt"] }
