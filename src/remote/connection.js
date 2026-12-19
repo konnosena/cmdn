@@ -1,7 +1,9 @@
 // One WebSocket to cmdn, re-opened with backoff. Emits parsed JSON messages and raw output bytes.
+// onAuthFailed('token') = pair again, onAuthFailed('session') = unlock again; no reconnect after either.
 export class Connection {
-  constructor({ token, onMessage, onBinary, onStatus, onAuthFailed }) {
+  constructor({ token, session, onMessage, onBinary, onStatus, onAuthFailed }) {
     this.token = token;
+    this.session = session;
     this.onMessage = onMessage;
     this.onBinary = onBinary;
     this.onStatus = onStatus;
@@ -40,10 +42,11 @@ export class Connection {
     this.socket = socket;
     this.authed = false;
     let errorText = '';
+    let reauth = false;
     this.onStatus('connecting');
     socket.onopen = () => {
       this.lastMessage = Date.now();
-      socket.send(JSON.stringify({ type: 'auth', token: this.token }));
+      socket.send(JSON.stringify({ type: 'auth', token: this.token, session: this.session }));
       // A server that rejects the token without closing must not leave us waiting forever.
       clearTimeout(this.authTimer);
       this.authTimer = setTimeout(() => { if (socket === this.socket && !this.authed) socket.close(); }, 8000);
@@ -57,6 +60,7 @@ export class Connection {
       }
       let message;
       try { message = JSON.parse(event.data); } catch { return; }
+      if (message.type === 'error' && message.reauth) reauth = true;
       if (!this.authed) {
         if (message.type === 'error') { errorText = message.message || ''; return; }
         if (message.type !== 'state') return;
@@ -68,31 +72,45 @@ export class Connection {
       }
       if (message.type !== 'pong') this.onMessage(message);
     };
-    socket.onclose = () => {
+    socket.onclose = event => {
       if (socket !== this.socket) return;
       const wasAuthed = this.authed;
       this.authed = false;
       clearInterval(this.pingTimer);
       if (this.closed) return;
+      if (event.code === 4401) return this.fail('token');
+      if (event.code === 4403 || reauth) return this.fail('session');
       this.onStatus('offline', errorText);
       if (wasAuthed) this.schedule();
-      // A close before the first state can be a bad token or just the network. Only a 401 means the former.
+      // A close before the first state can be bad credentials or just the network (a proxy may hide the
+      // close code). Ask over HTTP which one it is.
       else {
-        void this.checkToken().then(valid => {
+        void this.checkAuth().then(result => {
           if (this.closed || this.socket !== socket) return; // reconnected meanwhile
-          if (valid) this.schedule();
-          else this.onAuthFailed();
+          if (result) this.fail(result);
+          else this.schedule();
         });
       }
     };
   }
 
-  async checkToken() {
+  fail(kind) {
+    this.close();
+    this.onAuthFailed(kind);
+  }
+
+  // '' when the credentials are fine or the PC is unreachable, else 'token' or 'session'.
+  async checkAuth() {
     try {
-      const response = await fetch('/api/vapid', { headers: { Authorization: `Bearer ${this.token}` }, cache: 'no-store' });
-      return response.status !== 401;
+      const response = await fetch('/api/vapid', {
+        headers: { Authorization: `Bearer ${this.token}`, 'X-Cmdn-Session': this.session },
+        cache: 'no-store',
+      });
+      if (response.status !== 401) return '';
+      const body = await response.json().catch(() => ({}));
+      return body.reauth ? 'session' : 'token';
     } catch {
-      return true;
+      return '';
     }
   }
 
