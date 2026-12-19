@@ -33,15 +33,21 @@ async function buildRemote() {
     target: ['safari15', 'chrome100'],
     legalComments: 'linked',
     minify: true,
+    // style.css's font, copied to fonts/ under its own name.
+    loader: { '.woff2': 'copy' },
+    assetNames: 'fonts/[name]',
   });
   // Cache-bust through the query string so the served file names stay fixed.
   const version = async file => createHash('sha256').update(await readFile(`${out}/${file}`)).digest('hex').slice(0, 10);
+  const font = './fonts/symbols.woff2';
+  const css = await readFile(`${out}/style.css`, 'utf8');
+  await writeFile(`${out}/style.css`, css.replace(font, `${font}?v=${await version('fonts/symbols.woff2')}`));
   const html = (await readFile('src/remote/index.html', 'utf8'))
     .replace('src="app.js"', `src="app.js?v=${await version('app.js')}"`)
     .replace('href="style.css"', `href="style.css?v=${await version('style.css')}"`);
   await Promise.all([
     writeFile(`${out}/index.html`, html),
-    ...['sw.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png']
+    ...['sw.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'fonts/symbols-license.txt']
       .map(file => copyFile(`src/remote/${file}`, `${out}/${file}`)),
   ]);
 }

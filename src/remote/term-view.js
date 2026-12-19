@@ -8,11 +8,20 @@ const theme = {
   brightBlue: '#a3ccff', brightMagenta: '#dfbfff', brightCyan: '#9ee5ee', brightWhite: '#f4f8fd',
 };
 
-const fontFamily = "ui-monospace, Menlo, 'SF Mono', 'Cascadia Mono', 'Roboto Mono', 'Noto Sans Mono', monospace";
 const lineHeight = 1.1;
 const naturalFont = 13;
 const minFont = 7;
 const maxFont = 16;
+
+const monoFonts = "ui-monospace, Menlo, 'SF Mono', 'Cascadia Mono', 'Roboto Mono', 'Noto Sans Mono'";
+const textFamily = `${monoFonts}, monospace`;
+// The bundled symbols (style.css) only fill the gaps of the monospace fonts.
+const symbolFamily = `${monoFonts}, 'cmdn Symbols', monospace`;
+// xterm caches each glyph's width, so the terminal switches to the symbols only once they have loaded;
+// the new font string also makes it measure every glyph again.
+const symbolsLoaded = document.fonts
+  ? document.fonts.load(`${naturalFont}px 'cmdn Symbols'`, '\u23f5').then(faces => faces.length > 0, () => false)
+  : Promise.resolve(false);
 
 // Everything xterm can emit on its own (xterm 6.0.0 InputHandler/CoreBrowserTerminal/CoreMouseService).
 // None of it may reach the PTY from the phone: the desktop terminal already answers these.
@@ -52,7 +61,7 @@ export class TerminalView {
     this.host.className = 'term-host';
     this.measure = document.createElement('span');
     this.measure.className = 'term-measure';
-    this.measure.style.fontFamily = fontFamily;
+    this.measure.style.fontFamily = textFamily;
     this.measure.style.fontSize = `${naturalFont}px`;
     this.measure.textContent = 'W'.repeat(40);
     this.element.append(this.host, this.measure);
@@ -60,13 +69,16 @@ export class TerminalView {
     this.terminal = new Terminal({
       cols: this.cols,
       rows: this.rows,
-      fontFamily,
+      fontFamily: textFamily,
       fontSize: naturalFont,
       lineHeight,
       theme,
       scrollback: 5000,
       cursorBlink: false,
       windowsPty: { backend: 'conpty' },
+    });
+    symbolsLoaded.then(loaded => {
+      if (loaded) this.terminal.options.fontFamily = symbolFamily;
     });
     this.swallowQueries();
     this.terminal.onData(data => this.handleData(data));

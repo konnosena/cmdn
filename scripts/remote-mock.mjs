@@ -63,7 +63,12 @@ const prompt = p => (p.shell === 'powershell' ? `PS ${p.cwd}> ` : p.shell === 'w
 pane('p-echo', 'cmd', { ring: `${banner}C:\\work\\demo>` });
 pane('p-dsr', 'powershell', { ring: `PowerShell 7.5\r\n${queries}PS C:\\work\\demo> `, size: { cols: 100, rows: 30 } });
 pane('p-wsl', 'wsl', { number: 2, running: false });
-pane('p-busy', 'cmd', { activity: 'working', cwd: 'C:\\Users\\me\\プロジェクト', ring: `${banner}C:\\Users\\me\\プロジェクト>claude\r\n` });
+// Claude Code's symbols, which phone fonts lack (src/remote/fonts).
+const claude = [
+  '❯ fix the failing test', '', '⏺ Update(src/app.js)', '  ⎿  Updated src/app.js with 2 additions', '',
+  '✻ Thinking… (esc to interrupt)', '  ⏸ plan mode on (shift+tab to cycle)', '  ⏵⏵ auto mode on (shift+tab to cycle)', '',
+].join('\r\n');
+pane('p-busy', 'cmd', { activity: 'working', cwd: 'C:\\Users\\me\\プロジェクト', ring: `${banner}C:\\Users\\me\\プロジェクト>claude\r\n${claude}` });
 
 const workspaces = [
   { path: 'C:\\work\\demo', name: 'demo', tabs: [
@@ -281,6 +286,7 @@ function upgrade(request, socket) {
 const types = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.png': 'image/png', '.webmanifest': 'application/manifest+json', '.txt': 'text/plain; charset=utf-8',
+  '.woff2': 'font/woff2',
 };
 
 function json(response, status, body) {
