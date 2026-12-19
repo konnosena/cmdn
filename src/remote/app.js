@@ -85,7 +85,7 @@ const app = {
   enter: localStorage.getItem(enterKey) !== 'off',
   natural: null,
   sentNatural: '',
-  // Panes started/opened from the phone: claim the PTY size once after the first resize.
+  // Panes the user brought on screen (opened, started, returned to): claim the PTY size once after the next resize.
   claimOnAttach: new Set(),
   drafts: new Map(),
 };
@@ -224,6 +224,7 @@ function handleMessage(message) {
         app.attachedPane = null;
         app.receivingPane = null;
       }
+      app.claimOnAttach.delete(message.pane);
       break;
     case 'error':
       if (!message.reauth) toast(message.message || 'エラーが発生しました', 'error');
@@ -236,6 +237,7 @@ function handleState() {
     const entry = findPane(id);
     if (!entry || entry.pane.running || Date.now() - since > 15000) app.starting.delete(id);
   }
+  for (const id of app.claimOnAttach) if (!findPane(id)) app.claimOnAttach.delete(id);
   if (app.pendingOpen) {
     const { workspace, known, until } = app.pendingOpen;
     const created = [...allPanes()].find(entry => entry.workspace.path === workspace && !known.has(entry.pane.id));
@@ -275,6 +277,7 @@ function route() {
 
 function openPane(id) {
   if (app.paneId === id) return;
+  app.claimOnAttach.add(id);
   history.pushState({ fromList: true }, '', `#pane=${encodeURIComponent(id)}`);
   setPane(id);
 }
@@ -297,6 +300,7 @@ navigator.serviceWorker?.addEventListener('message', event => {
 });
 
 function setPane(id) {
+  if (app.paneId !== id && app.paneId) app.claimOnAttach.delete(app.paneId);
   if (app.paneId !== id && app.attachedPane) {
     send({ type: 'detach' });
     app.attachedPane = null;
@@ -330,7 +334,8 @@ let attachTimer = 0;
 function sendNaturalSize() {
   if (!app.natural || !app.attachedPane) return;
   const key = `${app.attachedPane}:${app.natural.cols}x${app.natural.rows}`;
-  if (key === app.sentNatural) return;
+  // A queued claim goes out even when the size is unchanged: the desktop may have taken it back since.
+  if (key === app.sentNatural && !app.claimOnAttach.has(app.attachedPane)) return;
   if (!send({ type: 'resize', pane: app.attachedPane, ...app.natural })) return;
   app.sentNatural = key;
   if (app.claimOnAttach.delete(app.attachedPane)) {
@@ -433,6 +438,7 @@ function dropSession() {
   app.receivingPane = null;
   app.starting.clear();
   app.pendingOpen = null;
+  app.claimOnAttach.clear();
   terminalView.clear();
 }
 
@@ -448,6 +454,9 @@ function unlock({ session, idleMs }) {
   // The server's idle limit can only shorten the phone's own.
   app.idleMs = Math.min(Number(idleMs) > 0 ? Number(idleMs) : maxIdleMs, maxIdleMs);
   app.hiddenAt = 0;
+  // Returning to the pane that was open when the lock came counts as opening it.
+  const { pane } = parseHash();
+  if (pane) app.claimOnAttach.add(pane);
   route();
   void refreshPushSubscription();
 }
@@ -691,6 +700,11 @@ document.addEventListener('visibilitychange', () => {
   else {
     noteShown(false);
     void checkVersion();
+    // Coming back to the open terminal takes the size; after a reconnect the claim waits for the re-attach.
+    if (app.session && app.paneId) {
+      app.claimOnAttach.add(app.paneId);
+      scheduleNaturalSize();
+    }
   }
 });
 window.addEventListener('pagehide', noteHidden);
