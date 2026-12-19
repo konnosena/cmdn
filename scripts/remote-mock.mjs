@@ -2,11 +2,13 @@
 // with fake panes. Run `node scripts/build.mjs --web-only` first.
 //   node scripts/remote-mock.mjs [--port 47823] [--code ABCD2345] [--idle-ms 900000]
 // Open it as http://localhost:<port>/ (WebAuthn needs a domain as RP ID, not an IP address).
-// Passkeys: challenges, origin, RP ID and base64url fields are checked; signatures are not.
+// Passkeys: challenges, origin, RP ID hash, flags, userHandle and base64url fields are checked; signatures
+// and attestation are not. Pairing returns a ticket that only authorizes registering the passkey.
 // Inspect: GET /mock/log (every WS message received). Simulate: POST /mock/desktop-claim?pane=ID
 // (the desktop takes the pane back), POST /mock/drop (cut every WebSocket), POST /mock/expire-sessions
 // (sessions end silently; the next HTTP call gets 401 reauth), POST /mock/lock (sessions end and
-// sockets close with 4403), POST /mock/revoke (devices removed, sockets close with 4401).
+// sockets close with 4403), POST /mock/revoke (devices removed, sockets close with 4401; their passkeys
+// then get 401 unknownCredential).
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -21,11 +23,16 @@ const idleMs = Number(arg('--idle-ms') || 900000);
 const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const pairCode = arg('--code') || Array.from(randomBytes(8), byte => alphabet[byte % alphabet.length]).join('');
 const root = 'dist/remote';
-// token -> { id, name, credential: { id } | null, challenge: { kind, value, expires } | null, failures: [] }
+// id -> { id, name, credential: { id } | null, ticket, ticketExpires, challenge: { value, expires } | null }
+// A device is pending (no credential) until its passkey is registered with the pairing ticket.
 const devices = new Map();
-// session -> { token, lastActive }
+// Discoverable logins: outstanding challenges (value -> expires), at most 32.
+const loginChallenges = new Map();
+const loginFailures = [];
+// session -> { deviceId, lastActive }
 const sessions = new Map();
 const issuedSessions = [];
+const issuedTickets = [];
 const passkeyLog = [];
 const log = [];
 const pushes = [];
@@ -125,17 +132,13 @@ function echo(p, data) {
 }
 
 function handleMessage(client, message) {
-  log.push({ at: Date.now(), ...message, token: message.token ? '***' : undefined, session: message.session ? '***' : undefined });
+  log.push({ at: Date.now(), ...message, session: message.session ? '***' : undefined });
   if (!client.authed) {
-    if (message.type !== 'auth' || !devices.has(message.token)) {
-      client.sendJson({ type: 'error', message: '認証に失敗しました' });
-      client.close(4401);
-    } else if (!sessionValid(message.session, message.token)) {
+    if (message.type !== 'auth' || !sessionValid(message.session)) {
       client.sendJson({ type: 'error', message: 'ロックを解除してください', reauth: true });
       client.close(4403);
     } else {
       client.authed = true;
-      client.token = message.token;
       client.session = message.session;
       clearTimeout(client.authTimer);
       client.sendJson({ type: 'state', state: publishedState() });
@@ -291,15 +294,10 @@ async function body(request) {
   return Buffer.concat(chunks);
 }
 
-function bearer(request) {
-  const match = /^Bearer (.+)$/.exec(request.headers.authorization || '');
-  return match && devices.has(match[1]) ? match[1] : '';
-}
-
 // A session lives while one of its sockets is open and until idleMs after its last use.
-function sessionValid(session, token) {
+function sessionValid(session) {
   const entry = typeof session === 'string' && sessions.get(session);
-  if (!entry || entry.token !== token) return false;
+  if (!entry || !devices.has(entry.deviceId)) return false;
   const open = [...clients].some(client => client.authed && client.session === session);
   if (!open && Date.now() - entry.lastActive > idleMs) {
     sessions.delete(session);
@@ -313,11 +311,11 @@ function touchSession(session) {
   if (entry) entry.lastActive = Date.now();
 }
 
-function newSession(token) {
+function newSession(device) {
   const session = randomBytes(32).toString('base64url');
-  sessions.set(session, { token, lastActive: Date.now() });
+  sessions.set(session, { deviceId: device.id, lastActive: Date.now() });
   issuedSessions.push(session);
-  return { session, idleMs };
+  return { session, idleMs, device: { id: device.id, name: device.name } };
 }
 
 function closeClients(filter, code) {
@@ -333,92 +331,109 @@ function closeClients(filter, code) {
 
 const b64url = /^[A-Za-z0-9_-]+$/;
 const isB64 = value => typeof value === 'string' && b64url.test(value);
+const userHandleOf = device => Buffer.from(device.id).toString('base64url');
 
-function challengeFor(device, kind) {
-  const value = randomBytes(32).toString('base64url');
-  device.challenge = { kind, value, expires: Date.now() + 120000 };
-  return value;
+function ticketDevice(request) {
+  const match = /^Bearer (.+)$/.exec(request.headers.authorization || '');
+  const device = match && [...devices.values()].find(item => item.ticket === match[1]);
+  return device && device.ticketExpires > Date.now() ? device : null;
 }
 
-// Throws a message when the ceremony result is malformed or does not answer our challenge.
-function checkCeremony(device, kind, body, host) {
+// Throws a message when the ceremony result is malformed or does not answer a challenge of ours.
+// Returns the device for a login.
+function checkCeremony(kind, body, host, device) {
   if (!body || body.type !== 'public-key' || !isB64(body.id) || body.id !== body.rawId) throw new Error('id/rawId/type');
   const response = body.response || {};
   const fields = kind === 'create' ? ['clientDataJSON', 'attestationObject'] : ['clientDataJSON', 'authenticatorData', 'signature'];
   for (const field of fields) if (!isB64(response[field])) throw new Error(`response.${field} is not base64url`);
-  if (kind === 'get' && response.userHandle !== null && response.userHandle !== undefined && !isB64(response.userHandle)) {
-    throw new Error('response.userHandle');
-  }
   const clientData = JSON.parse(Buffer.from(response.clientDataJSON, 'base64url').toString('utf8'));
-  const challenge = device.challenge;
-  device.challenge = null; // single use, even when the check fails
+  if (kind === 'create') {
+    const challenge = device.challenge;
+    device.challenge = null; // single use, even when the check fails
+    if (!challenge || challenge.expires < Date.now() || clientData.challenge !== challenge.value) throw new Error('challenge');
+  } else {
+    const expires = loginChallenges.get(clientData.challenge);
+    loginChallenges.delete(clientData.challenge);
+    if (!expires || expires < Date.now()) throw new Error('challenge');
+  }
   if (clientData.type !== `webauthn.${kind}`) throw new Error(`clientData.type ${clientData.type}`);
-  if (!challenge || challenge.kind !== kind || challenge.expires < Date.now() || clientData.challenge !== challenge.value) {
-    throw new Error('challenge');
-  }
   if (clientData.origin !== `http://${host}`) throw new Error(`origin ${clientData.origin}`);
-  if (kind === 'get' && body.id !== device.credential?.id) throw new Error('unknown credential');
-  const authData = Buffer.from(response[kind === 'create' ? 'attestationObject' : 'authenticatorData'], 'base64url');
-  if (kind === 'get') {
-    // rpIdHash (32) | flags: UP (0x01) and UV (0x04) required.
-    const rpIdHash = createHash('sha256').update(host.replace(/:\d+$/, '')).digest();
-    if (!authData.subarray(0, 32).equals(rpIdHash)) throw new Error('rpIdHash');
-    if ((authData[32] & 0x05) !== 0x05) throw new Error('UP/UV flags');
-  }
+  if (kind === 'create') return device;
+  const authData = Buffer.from(response.authenticatorData, 'base64url');
+  // rpIdHash (32) | flags: UP (0x01) and UV (0x04) required.
+  const rpIdHash = createHash('sha256').update(host.replace(/:\d+$/, '')).digest();
+  if (!authData.subarray(0, 32).equals(rpIdHash)) throw new Error('rpIdHash');
+  if ((authData[32] & 0x05) !== 0x05) throw new Error('UP/UV flags');
+  const owner = [...devices.values()].find(item => item.credential?.id === body.id);
+  if (!owner) throw Object.assign(new Error('unknown credential'), { unknown: true });
+  if (response.userHandle !== userHandleOf(owner)) throw new Error('userHandle');
+  return owner;
 }
 
-function tooManyFailures(device) {
-  device.failures = device.failures.filter(at => Date.now() - at < 600000);
-  return device.failures.length >= 10;
-}
-
-async function passkeyRoute(path, request, response, token) {
-  const device = devices.get(token);
+async function passkeyRoute(path, request, response) {
   const host = request.headers.host || '';
   const rpId = host.replace(/:\d+$/, '');
   const entry = { at: Date.now(), path };
   passkeyLog.push(entry);
+  if (path === '/api/passkey/login/options') {
+    const challenge = randomBytes(32).toString('base64url');
+    loginChallenges.set(challenge, Date.now() + 120000);
+    while (loginChallenges.size > 32) loginChallenges.delete(loginChallenges.keys().next().value);
+    return json(response, 200, { publicKey: { challenge, rpId, userVerification: 'required', timeout: 120000 } });
+  }
+  if (path === '/api/passkey/login') {
+    while (loginFailures.length && Date.now() - loginFailures[0] > 600000) loginFailures.shift();
+    if (loginFailures.length >= 10) return json(response, 429, { error: '失敗が続いたため、しばらく待ってからやり直してください' });
+    try {
+      const data = JSON.parse((await body(request)).toString() || 'null');
+      entry.body = data;
+      const device = checkCeremony('get', data, host);
+      entry.ok = true;
+      console.log(`[passkey] login ok (${device.name})`);
+      return json(response, 200, newSession(device));
+    } catch (error) {
+      loginFailures.push(Date.now());
+      entry.error = error.message;
+      console.log(`[passkey] login rejected: ${error.message}`);
+      if (error.unknown) {
+        return json(response, 401, { error: 'このスマホの登録は解除されています。PCで新しいペアリングコードを表示してください。', unknownCredential: true });
+      }
+      return json(response, 400, { error: '認証に失敗しました' });
+    }
+  }
+  const device = ticketDevice(request);
+  if (!device) return json(response, 401, { error: 'ペアリングの有効期限が切れました。もう一度コードを入力してください' });
   if (path === '/api/passkey/register/options') {
-    if (device.credential) return json(response, 409, { error: 'このスマホのパスキーは登録済みです' });
+    const challenge = randomBytes(32).toString('base64url');
+    device.challenge = { value: challenge, expires: Date.now() + 120000 };
+    const label = `cmdn (mock-pc)`;
     return json(response, 200, { publicKey: {
-      challenge: challengeFor(device, 'create'),
+      challenge,
       rp: { id: rpId, name: 'cmdn' },
-      user: { id: Buffer.from(device.id).toString('base64url'), name: device.name, displayName: device.name },
+      user: { id: userHandleOf(device), name: label, displayName: label },
       pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
       timeout: 120000,
       attestation: 'none',
-      authenticatorSelection: { userVerification: 'required', residentKey: 'discouraged' },
+      authenticatorSelection: { userVerification: 'required', residentKey: 'required', requireResidentKey: true },
     } });
   }
-  if (path === '/api/passkey/login/options') {
-    if (!device.credential) return json(response, 409, { error: 'パスキーが登録されていません', needsPasskey: true });
-    return json(response, 200, { publicKey: {
-      challenge: challengeFor(device, 'get'),
-      rpId,
-      allowCredentials: [{ type: 'public-key', id: device.credential.id }],
-      userVerification: 'required',
-      timeout: 120000,
-    } });
+  if (path === '/api/passkey/register') {
+    try {
+      const data = JSON.parse((await body(request)).toString() || 'null');
+      entry.body = data;
+      checkCeremony('create', data, host, device);
+      device.credential = { id: data.id };
+      device.ticket = null;
+      entry.ok = true;
+      console.log(`[passkey] register ok (${device.name})`);
+      return json(response, 200, newSession(device));
+    } catch (error) {
+      entry.error = error.message;
+      console.log(`[passkey] register rejected: ${error.message}`);
+      return json(response, 400, { error: '認証に失敗しました' });
+    }
   }
-  const kind = path === '/api/passkey/register' ? 'create' : path === '/api/passkey/login' ? 'get' : '';
-  if (!kind) return json(response, 404, { error: 'not found' });
-  if (tooManyFailures(device)) return json(response, 429, { error: '失敗が続いたため、しばらく待ってからやり直してください' });
-  if (kind === 'create' && device.credential) return json(response, 409, { error: 'このスマホのパスキーは登録済みです' });
-  if (kind === 'get' && !device.credential) return json(response, 409, { error: 'パスキーが登録されていません', needsPasskey: true });
-  try {
-    const data = JSON.parse((await body(request)).toString() || 'null');
-    entry.body = data;
-    checkCeremony(device, kind, data, host);
-    if (kind === 'create') device.credential = { id: data.id };
-    entry.ok = true;
-    console.log(`[passkey] ${kind} ok`);
-    return json(response, 200, newSession(token));
-  } catch (error) {
-    device.failures.push(Date.now());
-    entry.error = error.message;
-    console.log(`[passkey] ${kind} rejected: ${error.message}`);
-    return json(response, 400, { error: '認証に失敗しました' });
-  }
+  return json(response, 404, { error: 'not found' });
 }
 
 const server = createServer(async (request, response) => {
@@ -428,22 +443,23 @@ const server = createServer(async (request, response) => {
     if (path === '/api/pair' && request.method === 'POST') {
       const { code, name } = JSON.parse((await body(request)).toString() || '{}');
       if (code !== pairCode) return json(response, 400, { error: 'コードが違うか、有効期限が切れています' });
-      const token = randomBytes(32).toString('base64url');
-      const device = { id: randomBytes(4).toString('hex'), name, credential: null, challenge: null, failures: [] };
-      devices.set(token, device);
+      const ticket = randomBytes(32).toString('base64url');
+      const device = { id: randomBytes(16).toString('hex'), name, credential: null, ticket, ticketExpires: Date.now() + 600000, challenge: null };
+      devices.set(device.id, device);
+      issuedTickets.push(ticket);
       console.log(`[pair] ${name}`);
-      return json(response, 200, { token, device: { id: device.id, name } });
+      return json(response, 200, { ticket, device: { id: device.id, name } });
     }
+    if (path.startsWith('/api/passkey/') && request.method === 'POST') return passkeyRoute(path, request, response);
     if (path.startsWith('/api/')) {
-      const token = bearer(request);
-      if (!token) return json(response, 401, { error: 'このスマホの登録が解除されたか、期限が切れました' });
-      if (path.startsWith('/api/passkey/') && request.method === 'POST') return passkeyRoute(path, request, response, token);
       const session = request.headers['x-cmdn-session'];
-      if (!sessionValid(session, token)) return json(response, 401, { error: 'ロックを解除してください', reauth: true });
+      if (!sessionValid(session)) return json(response, 401, { error: 'ロックを解除してください', reauth: true });
       touchSession(session);
       if (path === '/api/vapid') return json(response, 200, { publicKey: vapidKey });
       if (path === '/api/push') {
-        const data = request.method === 'POST' ? JSON.parse((await body(request)).toString()) : null;
+        const raw = (await body(request)).toString();
+        const data = raw ? JSON.parse(raw) : null;
+        if (request.method === 'DELETE' && typeof data?.endpoint !== 'string') return json(response, 400, { error: 'endpoint がありません' });
         pushes.push({ method: request.method, data });
         console.log(`[push] ${request.method}`);
         response.writeHead(204);
@@ -458,7 +474,7 @@ const server = createServer(async (request, response) => {
       }
       return json(response, 404, { error: 'not found' });
     }
-    if (path === '/mock/log') return json(response, 200, { log, pushes, passkeys: passkeyLog, issuedSessions, panes: [...panes.values()].map(p => ({ id: p.id, owner: p.owner, size: p.size, remote: p.remote })) });
+    if (path === '/mock/log') return json(response, 200, { log, pushes, passkeys: passkeyLog, issuedSessions, issuedTickets, panes: [...panes.values()].map(p => ({ id: p.id, owner: p.owner, size: p.size, remote: p.remote })) });
     if (path === '/mock/drop' && request.method === 'POST') {
       for (const client of clients) client.socket.destroy();
       return json(response, 200, {});
