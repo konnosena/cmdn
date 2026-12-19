@@ -263,8 +263,13 @@ fn serves_through_tailscale() {
     let busy = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, PORT)).unwrap();
     let status = toggle(true);
     assert!(!status.running && status.error.is_some(), "{status:?}");
+    // The first retry fails the same way without reporting it again.
+    let reported = events.lock().unwrap().len();
+    thread::sleep(Duration::from_secs(8));
+    assert_eq!(events.lock().unwrap().len(), reported);
+    assert!(!remote.status().running && remote.lock().retrying);
     drop(busy);
-    let status = wait_running(true, 30);
+    let status = wait_running(true, 40);
     assert!(status.running && status.error.is_none(), "{status:?}");
 
     let status = toggle(false);
