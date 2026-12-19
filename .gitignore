@@ -4,3 +4,4 @@ dist/
 release/
 native/target/
 native/gen/
+native/target-test/
