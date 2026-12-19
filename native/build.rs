@@ -5,6 +5,11 @@ use std::{
 
 fn main() {
     embed_remote_app();
+    // The same sources give the same cmdn.exe, so `npm run package` gives the
+    // same build id: the MSVC linker otherwise stamps the link time.
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=/Brepro");
+    }
     tauri_build::build();
 }
 
