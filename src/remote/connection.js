@@ -1,8 +1,7 @@
 // One WebSocket to cmdn, re-opened with backoff. Emits parsed JSON messages and raw output bytes.
-// onAuthFailed('token') = pair again, onAuthFailed('session') = unlock again; no reconnect after either.
+// onAuthFailed('revoked') = the device is gone, onAuthFailed('session') = unlock again; no reconnect after either.
 export class Connection {
-  constructor({ token, session, onMessage, onBinary, onStatus, onAuthFailed }) {
-    this.token = token;
+  constructor({ session, onMessage, onBinary, onStatus, onAuthFailed }) {
     this.session = session;
     this.onMessage = onMessage;
     this.onBinary = onBinary;
@@ -46,8 +45,8 @@ export class Connection {
     this.onStatus('connecting');
     socket.onopen = () => {
       this.lastMessage = Date.now();
-      socket.send(JSON.stringify({ type: 'auth', token: this.token, session: this.session }));
-      // A server that rejects the token without closing must not leave us waiting forever.
+      socket.send(JSON.stringify({ type: 'auth', session: this.session }));
+      // A server that rejects the session without closing must not leave us waiting forever.
       clearTimeout(this.authTimer);
       this.authTimer = setTimeout(() => { if (socket === this.socket && !this.authed) socket.close(); }, 8000);
     };
@@ -78,7 +77,7 @@ export class Connection {
       this.authed = false;
       clearInterval(this.pingTimer);
       if (this.closed) return;
-      if (event.code === 4401) return this.fail('token');
+      if (event.code === 4401) return this.fail('revoked');
       if (event.code === 4403 || reauth) return this.fail('session');
       this.onStatus('offline', errorText);
       if (wasAuthed) this.schedule();
@@ -99,16 +98,11 @@ export class Connection {
     this.onAuthFailed(kind);
   }
 
-  // '' when the credentials are fine or the PC is unreachable, else 'token' or 'session'.
+  // 'session' when the session is no longer accepted, '' when it is or the PC is unreachable.
   async checkAuth() {
     try {
-      const response = await fetch('/api/vapid', {
-        headers: { Authorization: `Bearer ${this.token}`, 'X-Cmdn-Session': this.session },
-        cache: 'no-store',
-      });
-      if (response.status !== 401) return '';
-      const body = await response.json().catch(() => ({}));
-      return body.reauth ? 'session' : 'token';
+      const response = await fetch('/api/vapid', { headers: { 'X-Cmdn-Session': this.session }, cache: 'no-store' });
+      return response.status === 401 ? 'session' : '';
     } catch {
       return '';
     }
