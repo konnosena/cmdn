@@ -127,6 +127,14 @@ export class TerminalView {
     }, 2000);
   }
 
+  // Forget everything on screen, e.g. when the app locks.
+  clear() {
+    clearTimeout(this.ringTimer);
+    this.expectRing = false;
+    this.replaying = false;
+    this.terminal.reset();
+  }
+
   write(bytes) {
     if (this.expectRing) {
       this.expectRing = false;

@@ -3,11 +3,19 @@ import { formatDroppedPaths } from '../shell-paths.js';
 import { Connection } from './connection.js';
 import { TerminalView } from './term-view.js';
 
-const tokenKey = 'cmdn-remote-token';
+// Not a secret: only picks the first screen's wording. The passkey is the device's identity.
+const registeredKey = 'cmdn-remote-registered';
 const enterKey = 'cmdn-remote-enter';
 const shellLabels = { cmd: 'cmd', powershell: 'PowerShell', wsl: 'WSL' };
 const activityLabels = { working: '処理中', blocked: '応答待ち', ready: '入力待ち' };
 const uploadTypes = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/heic'];
+const maxIdleMs = 15 * 60 * 1000;
+const optionsMaxAge = 90 * 1000;
+const lockReasons = {
+  idle: 'しばらく使われていなかったためロックしました',
+  session: 'もう一度ロックを解除してください',
+  revoked: 'このスマホの登録が解除されたか、期限が切れました',
+};
 const extraShapes = {
   back: '<path d="m15 6-6 6 6 6"/>',
   bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
@@ -41,7 +49,18 @@ function button(props, ...children) {
 }
 
 const app = {
-  token: localStorage.getItem(tokenKey) || '',
+  // Authorizes registering this device's passkey right after pairing. Memory only.
+  ticket: '',
+  // Proof of a passkey unlock. Memory only: a reload or a long absence has to unlock again.
+  session: '',
+  idleMs: maxIdleMs,
+  hiddenAt: 0,
+  screen: '',
+  // Passkey options fetched ahead of the tap: { kind, publicKey, at }.
+  options: null,
+  optionsTimer: 0,
+  screenGen: 0,
+  passkeyUi: null,
   state: null,
   connection: null,
   status: 'offline',
@@ -128,7 +147,7 @@ function shellIcon(shell) {
 function connect() {
   app.connection?.close();
   app.connection = new Connection({
-    token: app.token,
+    session: app.session,
     onMessage: handleMessage,
     onBinary: bytes => {
       if (app.receivingPane && app.receivingPane === app.attachedPane && app.receivingPane === app.paneId) {
@@ -144,12 +163,25 @@ function connect() {
       }
       renderStatus();
     },
-    onAuthFailed: () => {
-      forgetToken();
-      toast('もう一度ペアリングしてください', 'error');
-    },
+    onAuthFailed: kind => lock(kind),
   });
   app.connection.connect();
+}
+
+// fetch with the session. A 401 means it is no longer accepted: lock.
+async function authFetch(path, options = {}) {
+  const { session } = app;
+  const response = await fetch(path, {
+    cache: 'no-store',
+    ...options,
+    headers: { 'X-Cmdn-Session': session, ...options.headers },
+  });
+  if (response.status === 401) {
+    // An answer to an older session must not lock a newer one.
+    if (session === app.session) lock('session');
+    throw Object.assign(new Error('unauthorized'), { auth: true });
+  }
+  return response;
 }
 
 function send(message) {
@@ -181,7 +213,7 @@ function handleMessage(message) {
       }
       break;
     case 'error':
-      toast(message.message || 'エラーが発生しました', 'error');
+      if (!message.reauth) toast(message.message || 'エラーが発生しました', 'error');
       break;
   }
 }
@@ -214,12 +246,16 @@ function parseHash() {
 
 function route() {
   const { pair, pane } = parseHash();
-  if (pair) app.pairCode = pair.toUpperCase();
-  if (!app.token) {
-    showPairing();
+  if (pair) {
+    app.pairCode = pair.toUpperCase();
+    history.replaceState(null, '', pane ? `#pane=${encodeURIComponent(pane)}` : location.pathname);
+  }
+  // Locked: the #pane link stays and opens after unlocking.
+  if (!app.session) {
+    if (pair) showPairing();
+    else if (!['lock', 'pair', 'passkey'].includes(app.screen)) showLock();
     return;
   }
-  if (pair) history.replaceState(null, '', pane ? `#pane=${encodeURIComponent(pane)}` : location.pathname);
   if (!app.connection) connect();
   setPane(pane || null);
 }
@@ -241,7 +277,10 @@ function goBack() {
 window.addEventListener('popstate', route);
 window.addEventListener('hashchange', route);
 navigator.serviceWorker?.addEventListener('message', event => {
-  if (event.data?.type === 'open-pane' && event.data.pane && app.token) openPane(event.data.pane);
+  const pane = event.data?.type === 'open-pane' && event.data.pane;
+  if (!pane) return;
+  if (app.session) openPane(pane);
+  else history.replaceState(null, '', `#pane=${encodeURIComponent(pane)}`);
 });
 
 function setPane(id) {
@@ -296,26 +335,17 @@ function defaultDeviceName() {
   return 'ブラウザ';
 }
 
-function forgetToken() {
-  app.connection?.close();
-  app.connection = null;
-  app.token = '';
-  app.state = null;
-  app.attachedPane = null;
-  app.receivingPane = null;
-  localStorage.removeItem(tokenKey);
-  showPairing();
-}
-
-function showPairing() {
+function showPairing(reason = '') {
+  app.ticket = '';
+  enterScreen('pair');
   terminalView.blur();
   const code = el('input', {
     class: 'field-input code-input', id: 'pair-code', value: app.pairCode,
     autocomplete: 'off', autocapitalize: 'characters', spellcheck: false, inputmode: 'text', required: true,
   });
   const name = el('input', { class: 'field-input', id: 'pair-name', value: defaultDeviceName(), maxlength: '40', autocomplete: 'off', required: true });
-  const error = el('p', { class: 'form-error', role: 'alert' });
-  const submit = el('button', { class: 'primary-button', type: 'submit' }, '接続');
+  const error = el('p', { class: 'form-error', role: 'alert' }, reason);
+  const submit = el('button', { class: 'primary-button', type: 'submit' }, '登録');
   code.addEventListener('input', () => {
     const value = code.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
     if (value !== code.value) code.value = value;
@@ -333,20 +363,14 @@ function showPairing() {
           body: JSON.stringify({ code: code.value.trim(), name: name.value.trim() || defaultDeviceName() }),
         });
         const body = await response.json().catch(() => ({}));
-        if (!response.ok || !body.token) {
+        if (!response.ok || !body.ticket) {
           error.textContent = typeof body.error === 'string' ? body.error
             : response.status === 403 ? 'このPCと同じTailscaleアカウントで接続してください'
               : 'コードが違うか、有効期限が切れています';
           return;
         }
-        app.token = body.token;
-        localStorage.setItem(tokenKey, app.token);
         app.pairCode = '';
-        const { pane } = parseHash();
-        history.replaceState(null, '', pane ? `#pane=${encodeURIComponent(pane)}` : location.pathname);
-        connect();
-        setPane(pane || null);
-        void refreshPushSubscription();
+        showCreatePasskey(body.ticket);
       } catch {
         error.textContent = 'PCに接続できません';
       } finally {
@@ -364,9 +388,294 @@ function showPairing() {
     el('img', { class: 'pair-logo', src: 'icon-192.png', alt: '' }),
     el('h1', {}, 'cmdn'),
     el('p', { class: 'pair-hint' }, 'PCのcmdnで「スマホから操作」を開き、ペアリングコードを表示してください。'),
-    form));
+    form,
+    button({ class: 'text-button forget', onclick: () => showLock() }, '登録済みのパスキーで解除')));
   if (!app.pairCode) code.focus();
 }
+
+// --- lock and passkeys -------------------------------------------------------
+
+function enterScreen(name) {
+  app.screen = name;
+  app.screenGen++;
+  app.passkeyUi = null;
+  app.options = null;
+  clearTimeout(app.optionsTimer);
+  document.querySelector('.sheet-backdrop')?.remove();
+}
+
+// Close everything that used the session and forget what it showed.
+function dropSession() {
+  toastElement.hidden = true; // the screen that follows says why
+  app.connection?.close();
+  app.connection = null;
+  app.session = '';
+  app.hiddenAt = 0;
+  setPane(null); // keeps the draft; render() does nothing without a session
+  app.state = null;
+  app.status = 'offline';
+  app.statusError = '';
+  app.attachedPane = null;
+  app.receivingPane = null;
+  app.starting.clear();
+  app.pendingOpen = null;
+  terminalView.clear();
+}
+
+function lock(reason = '') {
+  dropSession();
+  showLock(reason);
+}
+
+function unlock({ session, idleMs }) {
+  app.session = session;
+  app.ticket = '';
+  localStorage.setItem(registeredKey, '1');
+  // The server's idle limit can only shorten the phone's own.
+  app.idleMs = Math.min(Number(idleMs) > 0 ? Number(idleMs) : maxIdleMs, maxIdleMs);
+  app.hiddenAt = 0;
+  route();
+  void refreshPushSubscription();
+}
+
+function showLock(reason = '') {
+  const firstTime = !reason && !localStorage.getItem(registeredKey);
+  showPasskeyScreen('get', {
+    title: 'cmdn',
+    hint: lockReasons[reason] || (firstTime ? '登録済みならそのまま解除。初めてなら「新しく登録する」' : ''),
+    label: 'ロックを解除',
+    link: '新しく登録する',
+  });
+}
+
+function showCreatePasskey(ticket) {
+  app.ticket = ticket;
+  showPasskeyScreen('create', {
+    title: 'このスマホでパスキーを作成',
+    hint: '次回からはFace IDや指紋だけで開けます',
+    label: 'パスキーを作成',
+    link: 'ペアリングをやり直す',
+  });
+}
+
+function showPasskeyScreen(kind, { title, hint, label, link }) {
+  enterScreen(kind === 'create' ? 'passkey' : 'lock');
+  terminalView.blur();
+  document.title = 'cmdn';
+  const ui = {
+    kind,
+    gen: app.screenGen,
+    message: el('p', { class: 'form-error', role: 'alert' }),
+    action: el('button', { class: 'primary-button', type: 'button' }, label),
+    busy: false,
+    loading: null,
+  };
+  // WebAuthn straight from the tap: iOS refuses it without a user gesture.
+  ui.action.addEventListener('click', () => void runCeremony(ui));
+  root.replaceChildren(el('main', { class: 'pair-screen passkey-screen' },
+    el('img', { class: 'pair-logo', src: 'icon-192.png', alt: '' }),
+    el('h1', {}, title),
+    el('p', { class: 'pair-hint' }, hint),
+    el('div', { class: 'passkey-actions' }, ui.action, ui.message),
+    button({ class: 'text-button forget', onclick: () => showPairing() }, link)));
+  app.passkeyUi = ui;
+  void checkPasskeySupport(ui).then(ok => { if (ok) void loadOptions(ui); });
+}
+
+const isCurrent = ui => ui.gen === app.screenGen;
+
+function showMessage(ui, text) {
+  if (isCurrent(ui)) ui.message.textContent = text;
+}
+
+async function checkPasskeySupport(ui) {
+  if (!window.PublicKeyCredential || !navigator.credentials) {
+    showMessage(ui, 'このブラウザではパスキーを使えません。iPhoneはSafari、AndroidはChromeで開いてください');
+    ui.action.disabled = true;
+    ui.unsupported = true;
+    return false;
+  }
+  if (ui.kind === 'create') {
+    let available = false;
+    try { available = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(); } catch {}
+    if (!available) showMessage(ui, 'このスマホでFace ID・指紋・パスコードのいずれかを設定してください');
+  }
+  return true;
+}
+
+// Registering is authorized by the pairing ticket; logging in needs nothing but the passkey.
+async function passkeyPost(ui, path, body) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (ui.kind === 'create') headers.Authorization = `Bearer ${app.ticket}`;
+  const response = await fetch(path, { method: 'POST', cache: 'no-store', headers, body: JSON.stringify(body) });
+  return { status: response.status, data: (await response.json().catch(() => null)) || {} };
+}
+
+// One request at a time, so the newest challenge is the one kept.
+function loadOptions(ui) {
+  ui.loading ||= fetchOptions(ui).finally(() => { ui.loading = null; });
+  return ui.loading;
+}
+
+async function fetchOptions(ui) {
+  clearTimeout(app.optionsTimer);
+  const path = ui.kind === 'create' ? '/api/passkey/register/options' : '/api/passkey/login/options';
+  let result;
+  try {
+    result = await passkeyPost(ui, path, {});
+  } catch {
+    showMessage(ui, 'PCに接続できません');
+    return null;
+  }
+  if (!isCurrent(ui)) return null;
+  const { status, data } = result;
+  if (status === 200 && data.publicKey) {
+    app.options = { kind: ui.kind, publicKey: decodeOptions(data.publicKey), at: Date.now() };
+    // Keep a fresh challenge ready (it expires after 2 minutes) while the screen is in view.
+    app.optionsTimer = setTimeout(() => {
+      if (isCurrent(ui) && document.visibilityState === 'visible') void loadOptions(ui);
+    }, optionsMaxAge);
+    return app.options;
+  }
+  if (!handlePasskeyStatus(ui, status, data)) showMessage(ui, data.error || `PCがエラーを返しました (${status})`);
+  return null;
+}
+
+// true when the status moved to another screen or was explained.
+function handlePasskeyStatus(ui, status, data) {
+  // An expired ticket, or a passkey whose device was removed on the PC: register again.
+  if (status === 401 && (ui.kind === 'create' || data.unknownCredential)) {
+    showPairing(typeof data.error === 'string' ? data.error
+      : ui.kind === 'create' ? 'ペアリングの有効期限が切れました。もう一度コードを入力してください'
+        : 'このスマホの登録は解除されています。PCで新しいペアリングコードを表示してください。');
+    return true;
+  }
+  if (status === 429) {
+    showMessage(ui, '失敗が続いたため、しばらく待ってからやり直してください');
+    return true;
+  }
+  return false;
+}
+
+function freshOptions(kind) {
+  const options = app.options;
+  return options?.kind === kind && Date.now() - options.at < optionsMaxAge ? options : null;
+}
+
+async function runCeremony(ui) {
+  if (ui.busy || ui.unsupported) return;
+  ui.busy = true;
+  ui.action.disabled = true;
+  showMessage(ui, '');
+  try {
+    // With options at hand nothing is awaited before the WebAuthn call, so the tap still counts.
+    let options = freshOptions(ui.kind);
+    if (!options) options = await loadOptions(ui);
+    if (!options || !isCurrent(ui)) return;
+    // A challenge is good for one try.
+    app.options = null;
+    clearTimeout(app.optionsTimer);
+    let credential;
+    try {
+      credential = ui.kind === 'create'
+        ? await navigator.credentials.create({ publicKey: options.publicKey })
+        : await navigator.credentials.get({ publicKey: options.publicKey });
+    } catch (error) {
+      showMessage(ui, ceremonyErrorText(ui.kind, error));
+      void loadOptions(ui);
+      return;
+    }
+    if (!isCurrent(ui)) return;
+    let result;
+    try {
+      result = await passkeyPost(ui, ui.kind === 'create' ? '/api/passkey/register' : '/api/passkey/login', encodeCredential(credential));
+    } catch {
+      showMessage(ui, 'PCに接続できません');
+      void loadOptions(ui);
+      return;
+    }
+    if (!isCurrent(ui)) return;
+    const { status, data } = result;
+    if (status === 200 && data.session) {
+      unlock(data);
+      return;
+    }
+    if (status === 401 && data.unknownCredential) {
+      // Lets the phone hide the dead passkey from later pickers, where supported.
+      PublicKeyCredential.signalUnknownCredential?.({ rpId: options.publicKey.rpId, credentialId: credential.id }).catch(() => {});
+    }
+    if (handlePasskeyStatus(ui, status, data)) return;
+    showMessage(ui, data.error || (ui.kind === 'create' ? 'パスキーを登録できませんでした' : 'ロックを解除できませんでした'));
+    void loadOptions(ui);
+  } finally {
+    ui.busy = false;
+    ui.action.disabled = false;
+  }
+}
+
+function ceremonyErrorText(kind, error) {
+  const failed = kind === 'create' ? 'パスキーを作成できませんでした' : 'ロックを解除できませんでした';
+  // Cancelled, timed out, or no matching passkey on this phone.
+  if (error?.name === 'NotAllowedError') return `${kind === 'create' ? '作成' : '解除'}できませんでした。もう一度お試しください`;
+  if (error?.name === 'SecurityError') return 'このアドレスではパスキーを使えません。PCに表示されたQRコードから開いてください';
+  if (error?.name === 'InvalidStateError' && kind === 'create') return 'このスマホのパスキーは作成済みです';
+  return `${failed} (${error?.name || 'Error'})`;
+}
+
+function decodeOptions(publicKey) {
+  const options = { ...publicKey, challenge: base64UrlToBytes(publicKey.challenge) };
+  if (publicKey.user) options.user = { ...publicKey.user, id: base64UrlToBytes(publicKey.user.id) };
+  for (const key of ['excludeCredentials', 'allowCredentials']) {
+    if (Array.isArray(publicKey[key])) options[key] = publicKey[key].map(item => ({ ...item, id: base64UrlToBytes(item.id) }));
+  }
+  return options;
+}
+
+function bytesToBase64Url(buffer) {
+  let binary = '';
+  for (const byte of new Uint8Array(buffer)) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function encodeCredential(credential) {
+  const source = credential.response;
+  const response = { clientDataJSON: bytesToBase64Url(source.clientDataJSON) };
+  if (source.attestationObject) response.attestationObject = bytesToBase64Url(source.attestationObject);
+  else {
+    response.authenticatorData = bytesToBase64Url(source.authenticatorData);
+    response.signature = bytesToBase64Url(source.signature);
+    response.userHandle = source.userHandle?.byteLength ? bytesToBase64Url(source.userHandle) : null;
+  }
+  return { id: credential.id, rawId: bytesToBase64Url(credential.rawId), type: credential.type, response };
+}
+
+// Hidden for too long (by the wall clock: timers stop in the background) → lock on return.
+function noteHidden() {
+  if (!app.hiddenAt) app.hiddenAt = Date.now();
+}
+
+function noteShown(restored) {
+  const since = app.hiddenAt;
+  app.hiddenAt = 0;
+  if (app.session) {
+    const away = Date.now() - since;
+    // A page restored from the back/forward cache counts as opening the app; a clock that went back, as too long.
+    if (restored) lock();
+    else if (since && (away < 0 || away >= app.idleMs)) lock('idle');
+    return;
+  }
+  // Not during a ceremony: a new challenge would void the one being signed (the OS sheet may hide the page).
+  const ui = app.passkeyUi;
+  if (ui && isCurrent(ui) && !ui.unsupported && !ui.busy && !freshOptions(ui.kind)) void loadOptions(ui);
+}
+
+// Registered before any Connection so a stale session is dropped before it tries to reconnect.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') noteHidden();
+  else noteShown(false);
+});
+window.addEventListener('pagehide', noteHidden);
+window.addEventListener('pageshow', event => { if (event.persisted) noteShown(true); });
 
 // --- list -------------------------------------------------------------------
 
@@ -399,10 +708,7 @@ function renderList() {
     ...(workspace.tabs || []).map((tab, index) => renderTab(workspace, tab, index))));
   if (!app.state) groups.push(el('p', { class: 'empty' }, '接続しています…'));
   else if (!workspaces.length) groups.push(el('p', { class: 'empty' }, 'PCのcmdnで開いているフォルダーはありません'));
-  groups.push(button({
-    class: 'text-button forget',
-    onclick: () => { if (confirm('このスマホのペアリングを解除しますか？')) forgetToken(); },
-  }, 'ペアリングを解除'));
+  groups.push(button({ class: 'text-button forget', onclick: () => lock() }, 'ロックする'));
   listScreen.body.replaceChildren(...groups);
 }
 
@@ -685,15 +991,11 @@ async function uploadImage(fileInput) {
   const entry = findPane(app.paneId);
   toast('画像を送っています…');
   try {
-    const response = await fetch('/api/upload', {
+    const response = await authFetch('/api/upload', {
       method: 'POST',
-      headers: { Authorization: `Bearer ${app.token}`, 'Content-Type': type },
+      headers: { 'Content-Type': type },
       body: file,
     });
-    if (response.status === 401) {
-      forgetToken();
-      return;
-    }
     const body = await response.json().catch(() => ({}));
     if (!response.ok || !body.path) throw new Error(body.error || '');
     const text = formatDroppedPaths([body.path], entry?.pane.shell || 'cmd');
@@ -705,6 +1007,7 @@ async function uploadImage(fileInput) {
     autosize(input);
     toast('画像のパスを入力しました');
   } catch (error) {
+    if (error.auth) return;
     toast(`画像を送れませんでした${error.message ? `: ${error.message}` : ''}`, 'error');
   }
 }
@@ -776,14 +1079,10 @@ function base64UrlToBytes(text) {
 }
 
 async function api(path, options = {}) {
-  const response = await fetch(path, {
+  const response = await authFetch(path, {
     ...options,
-    headers: { Authorization: `Bearer ${app.token}`, ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...options.headers },
+    headers: { ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...options.headers },
   });
-  if (response.status === 401) {
-    forgetToken();
-    throw new Error('unauthorized');
-  }
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   return response.status === 204 ? null : response.json().catch(() => null);
 }
@@ -796,11 +1095,16 @@ async function togglePush() {
   }
   if (app.pushOn) {
     try {
-      await (await currentSubscription())?.unsubscribe();
-      await api('/api/push', { method: 'DELETE' });
+      // A server that misses the DELETE drops the endpoint once the push service rejects it.
+      const subscription = await currentSubscription();
+      if (subscription) {
+        const { endpoint } = subscription;
+        await subscription.unsubscribe();
+        await api('/api/push', { method: 'DELETE', body: JSON.stringify({ endpoint }) });
+      }
       toast('通知をオフにしました');
-    } catch {
-      toast('通知をオフにできませんでした', 'error');
+    } catch (error) {
+      if (!error.auth) toast('通知をオフにできませんでした', 'error');
     }
     void updateBell();
     return;
@@ -814,8 +1118,8 @@ async function togglePush() {
   try {
     await subscribePush();
     toast('通知を有効にしました');
-  } catch {
-    toast('通知を有効にできませんでした', 'error');
+  } catch (error) {
+    if (!error.auth) toast('通知を有効にできませんでした', 'error');
   }
   void updateBell();
 }
@@ -839,7 +1143,7 @@ async function subscribePush() {
 
 // After re-pairing the browser still holds a subscription the new device entry does not know.
 async function refreshPushSubscription() {
-  if (!pushSupported() || Notification.permission !== 'granted' || !app.token) return;
+  if (!pushSupported() || Notification.permission !== 'granted' || !app.session) return;
   const subscription = await currentSubscription().catch(() => null);
   if (subscription) {
     await api('/api/push', { method: 'POST', body: JSON.stringify({ subscription: subscription.toJSON() }) }).catch(() => {});
@@ -849,7 +1153,8 @@ async function refreshPushSubscription() {
 // --- render -----------------------------------------------------------------
 
 function render() {
-  if (!app.token) return;
+  if (!app.session) return;
+  if (app.screen !== 'main') enterScreen('main');
   if (app.paneId) renderTerminal();
   else {
     terminalView.blur();
@@ -863,5 +1168,6 @@ function render() {
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
 }
+// Builds before the passkey change kept a bearer token here.
+localStorage.removeItem('cmdn-remote-token');
 route();
-if (app.token) void refreshPushSubscription();

@@ -86,6 +86,11 @@ h1, h2 { margin: 0; }
 .form-error { min-height: 1.45em; margin: 6px 0 0; color: var(--error); font-size: 14px; }
 .primary-button { min-height: 46px; padding: 0 20px; border: 1px solid var(--secondary); border-radius: 8px; background: var(--selection); font-weight: 600; }
 .primary-button:active { background: #2c2c2c; }
+.passkey-screen h1 { max-width: 340px; text-align: center; }
+.passkey-screen .pair-hint:empty { display: none; }
+.passkey-screen .pair-hint:empty + .passkey-actions { margin-top: 24px; }
+.passkey-actions { display: flex; flex-direction: column; width: min(340px, 100%); gap: 6px; }
+.passkey-actions .form-error { text-align: center; }
 
 /* list */
 .list-body { flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; padding-bottom: calc(var(--safe-bottom) + 16px); }
