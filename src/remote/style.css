@@ -71,6 +71,10 @@ h1, h2 { margin: 0; }
 .icon-button:active { background: var(--hover); }
 .icon-button[aria-pressed=true] { color: var(--text); background: var(--selection); }
 .conn-status { flex: none; padding: 6px 14px; border-bottom: 1px solid var(--line); font-size: 13px; color: var(--secondary); }
+.update-bar { display: flex; flex: none; align-items: center; justify-content: space-between; gap: 10px; padding: 4px 8px 4px 14px; border-bottom: 1px solid var(--line); font-size: 13px; color: var(--secondary); }
+.update-button { flex: none; min-height: 30px; padding: 0 12px; border: 1px solid var(--control-border); border-radius: 6px; background: var(--control); color: var(--text); font-size: 13px; }
+.update-button:active { background: var(--selection); }
+.pair-screen .update-bar { justify-content: center; margin-top: 20px; padding: 0; border: 0; }
 
 /* pairing */
 .pair-screen { flex: 1; overflow: auto; padding: calc(env(safe-area-inset-top, 0px) + 48px) 24px calc(var(--safe-bottom) + 24px); display: flex; flex-direction: column; align-items: center; }

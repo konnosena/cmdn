@@ -1,0 +1,11 @@
+{
+  "//": [
+    "The contract between the phone web app (src/remote) and the cmdn.exe that serves it.",
+    "A running cmdn.exe serves a newer installed web app only when this number matches its own,",
+    "so bump it whenever the web app needs something an older cmdn.exe does not give it:",
+    "WebSocket messages, HTTP routes and their fields or meaning, the pairing and passkey flow,",
+    "the server's Content-Security-Policy header, its content type map, or its response headers.",
+    "Read by scripts/build.mjs (into dist/remote/web.json) and native/build.rs."
+  ],
+  "protocol": 1
+}

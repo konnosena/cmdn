@@ -1,4 +1,5 @@
-//! The phone web app, embedded from dist/remote at compile time.
+//! The phone web app, embedded from dist/remote at compile time, and its
+//! protocol number (`PROTOCOL`) from src/remote/protocol.json.
 
 include!(concat!(env!("OUT_DIR"), "/remote_assets.rs"));
 

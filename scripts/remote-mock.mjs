@@ -9,6 +9,9 @@
 // (sessions end silently; the next HTTP call gets 401 reauth), POST /mock/lock (sessions end and
 // sockets close with 4403), POST /mock/revoke (devices removed, sockets close with 4401; their passkeys
 // then get 401 unknownCredential).
+// Web updates: GET /api/web-version reports dist/remote's version. POST /mock/web-version {"version":"x"} makes it
+// report another one; add "serve":true to also put it in the served index.html, as if that build were installed.
+// POST /mock/web-version {} goes back to the built one. /mock/log lists the checks under webVersionChecks.
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -37,6 +40,10 @@ const passkeyLog = [];
 const log = [];
 const pushes = [];
 const clients = new Set();
+const webVersionChecks = [];
+// { version, serve } while the reported web app version is overridden.
+let webOverride = null;
+const builtVersion = async () => JSON.parse(await readFile(join(root, 'web.json'), 'utf8')).version;
 
 const { publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
 const jwk = publicKey.export({ format: 'jwk' });
@@ -457,6 +464,12 @@ const server = createServer(async (request, response) => {
       return json(response, 200, { ticket, device: { id: device.id, name } });
     }
     if (path.startsWith('/api/passkey/') && request.method === 'POST') return passkeyRoute(path, request, response);
+    // Like cmdn: no session needed, and none is touched.
+    if (path === '/api/web-version' && request.method === 'GET') {
+      webVersionChecks.push({ at: Date.now(), session: Boolean(request.headers['x-cmdn-session']) });
+      response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      return response.end(JSON.stringify({ version: webOverride?.version || await builtVersion() }));
+    }
     if (path.startsWith('/api/')) {
       const session = request.headers['x-cmdn-session'];
       if (!sessionValid(session)) return json(response, 401, { error: 'ロックを解除してください', reauth: true });
@@ -480,7 +493,19 @@ const server = createServer(async (request, response) => {
       }
       return json(response, 404, { error: 'not found' });
     }
-    if (path === '/mock/log') return json(response, 200, { log, pushes, passkeys: passkeyLog, issuedSessions, issuedTickets, panes: [...panes.values()].map(p => ({ id: p.id, owner: p.owner, size: p.size, remote: p.remote })) });
+    if (path === '/mock/log') {
+      return json(response, 200, {
+        log, pushes, passkeys: passkeyLog, issuedSessions, issuedTickets, webVersionChecks,
+        sessions: [...sessions.values()].map(({ deviceId, lastActive }) => ({ deviceId, lastActive })),
+        panes: [...panes.values()].map(p => ({ id: p.id, owner: p.owner, size: p.size, remote: p.remote })),
+      });
+    }
+    if (path === '/mock/web-version' && request.method === 'POST') {
+      const { version, serve } = JSON.parse((await body(request)).toString() || '{}');
+      webOverride = typeof version === 'string' && /^[A-Za-z0-9]{1,64}$/.test(version) ? { version, serve: Boolean(serve) } : null;
+      console.log(`[web-version] ${webOverride ? `${version}${serve ? ' (served)' : ''}` : 'built'}`);
+      return json(response, 200, { version: webOverride?.version || await builtVersion() });
+    }
     if (path === '/mock/drop' && request.method === 'POST') {
       for (const client of clients) client.socket.destroy();
       return json(response, 200, {});
@@ -509,7 +534,10 @@ const server = createServer(async (request, response) => {
     }
     const file = normalize(join(root, path === '/' ? 'index.html' : decodeURIComponent(path)));
     if (!file.startsWith(normalize(root))) return json(response, 403, {});
-    const data = await readFile(file);
+    let data = await readFile(file);
+    if (webOverride?.serve && file === normalize(join(root, 'index.html'))) {
+      data = data.toString('utf8').replace(/(<meta name="cmdn-web-version" content=")[^"]*/, `$1${webOverride.version}`);
+    }
     const headers = { 'Content-Type': types[extname(file)] || 'application/octet-stream' };
     if (/index\.html$|sw\.js$/.test(file)) headers['Cache-Control'] = 'no-cache';
     if (file.endsWith('sw.js')) headers['Service-Worker-Allowed'] = '/';

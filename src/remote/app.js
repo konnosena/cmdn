@@ -11,6 +11,12 @@ const activityLabels = { working: '処理中', blocked: '応答待ち', ready: '
 const uploadTypes = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/heic'];
 const maxIdleMs = 15 * 60 * 1000;
 const optionsMaxAge = 90 * 1000;
+const versionPollMs = 60 * 1000;
+// The web app version this page was built as, and the one it last reloaded into on its own.
+const webVersion = document.querySelector('meta[name="cmdn-web-version"]')?.content || '';
+const reloadedKey = 'cmdn-remote-reloaded';
+// The screen to come back to after a reload into a newer web app.
+const resumeKey = 'cmdn-remote-resume';
 const lockReasons = {
   idle: 'しばらく使われていなかったためロックしました',
   session: 'もう一度ロックを解除してください',
@@ -56,6 +62,9 @@ const app = {
   idleMs: maxIdleMs,
   hiddenAt: 0,
   screen: '',
+  lockReason: '',
+  // A newer web app version the PC serves.
+  update: '',
   // Passkey options fetched ahead of the tap: { kind, publicKey, at }.
   options: null,
   optionsTimer: 0,
@@ -85,6 +94,9 @@ const root = document.getElementById('app');
 const toastElement = el('div', { class: 'toast', role: 'status', hidden: true });
 document.body.append(toastElement);
 let toastTimer = 0;
+const updateBar = el('div', { class: 'update-bar', role: 'status', hidden: true },
+  el('span', { class: 'truncate' }, '更新があります'),
+  button({ class: 'update-button', onclick: () => reloadInto(app.update) }, '再読み込み'));
 
 function toast(text, kind = '') {
   toastElement.textContent = text;
@@ -157,6 +169,7 @@ function connect() {
     onStatus: (status, error = '') => {
       app.status = status;
       app.statusError = error;
+      if (status === 'online') void checkVersion();
       if (status !== 'online') {
         app.attachedPane = null;
         app.receivingPane = null;
@@ -390,6 +403,7 @@ function showPairing(reason = '') {
     el('p', { class: 'pair-hint' }, 'PCのcmdnで「スマホから操作」を開き、ペアリングコードを表示してください。'),
     form,
     button({ class: 'text-button forget', onclick: () => showLock() }, '登録済みのパスキーで解除')));
+  if (placeUpdateBar(root.firstChild)) return;
   if (!app.pairCode) code.focus();
 }
 
@@ -439,6 +453,7 @@ function unlock({ session, idleMs }) {
 }
 
 function showLock(reason = '') {
+  app.lockReason = reason;
   const firstTime = !reason && !localStorage.getItem(registeredKey);
   showPasskeyScreen('get', {
     title: 'cmdn',
@@ -479,6 +494,7 @@ function showPasskeyScreen(kind, { title, hint, label, link }) {
     el('div', { class: 'passkey-actions' }, ui.action, ui.message),
     button({ class: 'text-button forget', onclick: () => showPairing() }, link)));
   app.passkeyUi = ui;
+  if (placeUpdateBar(root.firstChild)) return;
   void checkPasskeySupport(ui).then(ok => { if (ok) void loadOptions(ui); });
 }
 
@@ -672,10 +688,77 @@ function noteShown(restored) {
 // Registered before any Connection so a stale session is dropped before it tries to reconnect.
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') noteHidden();
-  else noteShown(false);
+  else {
+    noteShown(false);
+    void checkVersion();
+  }
 });
 window.addEventListener('pagehide', noteHidden);
-window.addEventListener('pageshow', event => { if (event.persisted) noteShown(true); });
+window.addEventListener('pageshow', event => {
+  if (!event.persisted) return;
+  noteShown(true);
+  void checkVersion();
+});
+
+// --- updates ----------------------------------------------------------------
+
+// Asks which web app the PC serves now. Not a use of the phone: no session, and the idle lock is unaffected.
+let checkingVersion = false;
+async function checkVersion() {
+  if (!webVersion || checkingVersion) return;
+  checkingVersion = true;
+  try {
+    const response = await fetch('/api/web-version', { cache: 'no-store' });
+    const version = response.ok ? (await response.json()).version : '';
+    if (typeof version === 'string' && version) {
+      app.update = version === webVersion ? '' : version;
+      offerUpdate();
+    }
+  } catch {
+    // Offline, or a cmdn without updates: the next check tries again.
+  } finally {
+    checkingVersion = false;
+  }
+}
+setInterval(() => { if (document.visibilityState === 'visible') void checkVersion(); }, versionPollMs);
+
+// Remembered per version, so a reload that does not bring it is not repeated on its own.
+function reloadInto(version) {
+  sessionStorage.setItem(reloadedKey, version);
+  sessionStorage.setItem(resumeKey, JSON.stringify({ screen: app.screen, reason: app.screen === 'lock' ? app.lockReason : '' }));
+  location.reload();
+}
+
+// Nothing would be lost: the lock screen outside a passkey prompt, or an untouched pairing form. Never the passkey
+// step: its ticket lives in memory and the pairing code is spent.
+function reloadable() {
+  if (app.screen === 'lock') return !app.passkeyUi?.busy;
+  if (app.screen !== 'pair') return false;
+  const form = document.querySelector('.pair-form');
+  return !!form && !form.elements['pair-code'].value && form.elements['pair-name'].value === defaultDeviceName()
+    && !form.querySelector('.form-error').textContent && !form.querySelector('[type=submit]').disabled;
+}
+
+// true when the page is reloading.
+function offerUpdate() {
+  if (app.update && reloadable() && sessionStorage.getItem(reloadedKey) !== app.update) {
+    reloadInto(app.update);
+    return true;
+  }
+  updateBar.hidden = !app.update || app.screen === 'passkey';
+  return false;
+}
+
+// Under the top bar, or at the end of the lock and pairing screens. true when the page is reloading.
+function placeUpdateBar(screen) {
+  const status = screen.querySelector(':scope > .conn-status');
+  if (status) {
+    if (status.previousSibling !== updateBar) status.before(updateBar);
+  } else if (screen.lastChild !== updateBar) {
+    screen.append(updateBar);
+  }
+  return offerUpdate();
+}
 
 // --- list -------------------------------------------------------------------
 
@@ -1162,6 +1245,7 @@ function render() {
     renderList();
     renderStatus();
   }
+  placeUpdateBar(root.firstChild);
   syncAttach();
 }
 
@@ -1170,4 +1254,13 @@ if ('serviceWorker' in navigator) {
 }
 // Builds before the passkey change kept a bearer token here.
 localStorage.removeItem('cmdn-remote-token');
+{
+  let resume = {};
+  try { resume = JSON.parse(sessionStorage.getItem(resumeKey)) || {}; } catch {}
+  sessionStorage.removeItem(resumeKey);
+  if (!parseHash().pair) {
+    if (resume.screen === 'pair') showPairing();
+    else if (resume.reason) showLock(resume.reason);
+  }
+}
 route();

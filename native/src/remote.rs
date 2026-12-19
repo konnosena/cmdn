@@ -9,6 +9,7 @@ mod push;
 mod server;
 mod tailscale;
 mod unlock;
+mod web;
 mod webauthn;
 
 use std::{
@@ -259,6 +260,8 @@ pub struct Remote {
     emit: Emit,
     inner: Mutex<Inner>,
     broadcast: broadcast::Sender<Broadcast>,
+    /// The phone web app to serve; kept while the server stops and starts.
+    web: Arc<web::Web>,
     lifecycle: tokio::sync::Mutex<()>,
     toast: OnceLock<Toast>,
 }
@@ -300,6 +303,7 @@ impl Remote {
                 pending: Vec::new(),
             }),
             broadcast: broadcast::channel(64).0,
+            web: Arc::new(web::Web::for_this_exe()),
             lifecycle: tokio::sync::Mutex::new(()),
             toast: OnceLock::new(),
         });

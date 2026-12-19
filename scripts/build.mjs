@@ -1,5 +1,6 @@
+import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { spawn, spawnSync } from 'node:child_process';
 import { build } from 'esbuild';
 import { stageConpty } from './conpty.mjs';
@@ -45,11 +46,32 @@ async function buildRemote() {
   const html = (await readFile('src/remote/index.html', 'utf8'))
     .replace('src="app.js"', `src="app.js?v=${await version('app.js')}"`)
     .replace('href="style.css"', `href="style.css?v=${await version('style.css')}"`);
-  await Promise.all([
-    writeFile(`${out}/index.html`, html),
-    ...['sw.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'fonts/symbols-license.txt']
-      .map(file => copyFile(`src/remote/${file}`, `${out}/${file}`)),
-  ]);
+  await Promise.all(['sw.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'fonts/symbols-license.txt']
+    .map(file => copyFile(`src/remote/${file}`, `${out}/${file}`)));
+  await writeManifest(out, html);
+}
+
+const sha256 = data => createHash('sha256').update(data).digest('hex');
+
+// web.json: what a running cmdn.exe needs to serve this build in place of its own (native/src/remote/web.rs).
+// The version names the content, so the same sources always give the same web.json.
+async function writeManifest(out, html) {
+  const { protocol } = JSON.parse(await readFile('src/remote/protocol.json', 'utf8'));
+  if (!Number.isInteger(protocol) || protocol < 1) throw new Error('src/remote/protocol.json needs a positive "protocol".');
+  const files = {};
+  const names = (await readdir(out, { recursive: true, withFileTypes: true }))
+    .filter(entry => entry.isFile())
+    .map(entry => path.relative(out, path.join(entry.parentPath, entry.name)).replaceAll(path.sep, '/'))
+    .sort();
+  for (const name of names) files[name] = sha256(await readFile(`${out}/${name}`));
+  // index.html carries the version, so it is hashed as the template it is made from.
+  const version = sha256([protocol, ...names.map(name => `${name} ${files[name]}`), html].join('\n')).slice(0, 16);
+  const page = html.replace('<meta name="cmdn-web-version" content="">', `<meta name="cmdn-web-version" content="${version}">`);
+  if (page === html) throw new Error('src/remote/index.html lost its cmdn-web-version meta tag.');
+  await writeFile(`${out}/index.html`, page);
+  files['index.html'] = sha256(page);
+  const sorted = Object.fromEntries(Object.keys(files).sort().map(name => [name, files[name]]));
+  await writeFile(`${out}/web.json`, `${JSON.stringify({ protocol, version, files: sorted }, null, 2)}\n`);
 }
 
 await Promise.all([buildDesktop(), buildRemote()]);

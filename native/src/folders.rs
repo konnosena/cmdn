@@ -16,15 +16,18 @@ pub fn install_root() -> Option<PathBuf> {
 }
 
 pub fn is_installed(executable: &Path) -> bool {
-    let Some(install) = install_root() else {
-        return false;
-    };
+    install_root().is_some_and(|install| is_installed_in(executable, &install))
+}
+
+/// Whether `executable` sits in a folder of its own directly under `root`.
+pub fn is_installed_in(executable: &Path, root: &Path) -> bool {
     executable
         .parent()
         .and_then(Path::parent)
-        .is_some_and(|root| {
-            root.to_string_lossy()
-                .eq_ignore_ascii_case(&install.to_string_lossy())
+        .is_some_and(|parent| {
+            parent
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&root.to_string_lossy())
         })
 }
 
