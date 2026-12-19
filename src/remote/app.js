@@ -442,7 +442,7 @@ function showLock(reason = '') {
   const firstTime = !reason && !localStorage.getItem(registeredKey);
   showPasskeyScreen('get', {
     title: 'cmdn',
-    hint: lockReasons[reason] || (firstTime ? '初めての場合は「新しく登録する」へ' : ''),
+    hint: lockReasons[reason] || (firstTime ? '登録済みならそのまま解除。初めてなら「新しく登録する」' : ''),
     label: 'ロックを解除',
     link: '新しく登録する',
   });
@@ -544,7 +544,7 @@ async function fetchOptions(ui) {
 // true when the status moved to another screen or was explained.
 function handlePasskeyStatus(ui, status, data) {
   // An expired ticket, or a passkey whose device was removed on the PC: register again.
-  if (status === 401) {
+  if (status === 401 && (ui.kind === 'create' || data.unknownCredential)) {
     showPairing(typeof data.error === 'string' ? data.error
       : ui.kind === 'create' ? 'ペアリングの有効期限が切れました。もう一度コードを入力してください'
         : 'このスマホの登録は解除されています。PCで新しいペアリングコードを表示してください。');
@@ -599,6 +599,10 @@ async function runCeremony(ui) {
     if (status === 200 && data.session) {
       unlock(data);
       return;
+    }
+    if (status === 401 && data.unknownCredential) {
+      // Lets the phone hide the dead passkey from later pickers, where supported.
+      PublicKeyCredential.signalUnknownCredential?.({ rpId: options.publicKey.rpId, credentialId: credential.id }).catch(() => {});
     }
     if (handlePasskeyStatus(ui, status, data)) return;
     showMessage(ui, data.error || (ui.kind === 'create' ? 'パスキーを登録できませんでした' : 'ロックを解除できませんでした'));
