@@ -894,7 +894,10 @@ function createPane(tab, number = tab.nextPane, shell = 'cmd') {
   tab.nextPane = Math.max(tab.nextPane, number + 1);
   const pane = new TerminalPane(tab.workspace, number,
     () => setActivePane(tab, pane),
-    updateStatus, () => updateActivity(tab),
+    updateStatus, () => {
+      updateActivity(tab);
+      schedulePublish();
+    },
     resolveTerminalAppearance(windowsAppearance, appearancePreferences), shell);
   pane.onRunningChange = schedulePublish;
   terminals.set(pane.id, pane);
