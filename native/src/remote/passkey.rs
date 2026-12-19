@@ -1,14 +1,17 @@
-//! Passkey registration and login, and the sessions they unlock.
+//! Passkey registration and login, and the sessions they unlock. The
+//! passkey is the device's identity: after registering, a phone logs in with
+//! a discoverable credential and nothing else.
 
 use std::{sync::Arc, time::Instant};
 
 use base64ct::{Base64UrlUnpadded, Encoding};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
 
 use super::{
-    Remote, StoredPasskey, now_ms,
-    unlock::{Ceremony, SESSION_IDLE},
+    Device, Remote, StoredPasskey, now_ms,
+    unlock::{LOGIN, SESSION_IDLE},
     webauthn::{self, Assertion, Credential, Failure, Party, Response},
 };
 
@@ -16,26 +19,33 @@ const TIMEOUT_MS: u64 = 120_000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum PasskeyError {
-    /// The device is gone (revoked or expired).
-    Unpaired,
-    /// Registering, but the device already has a passkey.
-    Exists,
-    /// Logging in, but the device has no passkey yet.
-    Missing,
+    /// The registration ticket is wrong or expired: pair again.
+    Ticket,
+    /// The credential belongs to no device (revoked or expired).
+    UnknownCredential,
     /// Too many failed checks recently.
     Limited,
-    /// No unused, unexpired challenge for this ceremony.
+    /// No unused, unexpired challenge.
     Challenge,
     Failed(Failure),
 }
 
-/// Why a request that needs an unlocked phone was refused.
+/// A phone that proved its passkey.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Denied {
-    /// The token is wrong, revoked or expired: pair again.
-    Token,
-    /// The session is missing or expired, or there is no passkey: unlock again.
-    Session,
+pub struct Unlocked {
+    pub session: String,
+    pub id: String,
+    pub name: String,
+}
+
+impl Unlocked {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "session": self.session,
+            "idleMs": SESSION_IDLE.as_millis() as u64,
+            "device": { "id": self.id, "name": self.name },
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -109,50 +119,68 @@ fn verify_registration(
     )
 }
 
+struct DecodedLogin {
+    raw_id: Vec<u8>,
+    client_data_json: Vec<u8>,
+    authenticator_data: Vec<u8>,
+    signature: Vec<u8>,
+    user_handle: Vec<u8>,
+}
+
+impl DecodedLogin {
+    fn new(request: &LoginRequest) -> Result<Self, Failure> {
+        // A discoverable credential always names its user.
+        let user_handle = decode(request.response.user_handle.as_deref().unwrap_or_default())?;
+        if user_handle.is_empty() {
+            return Err(Failure::Credential);
+        }
+        Ok(Self {
+            raw_id: decode(&request.raw_id)?,
+            client_data_json: decode(&request.response.client_data_json)?,
+            authenticator_data: decode(&request.response.authenticator_data)?,
+            signature: decode(&request.response.signature)?,
+            user_handle,
+        })
+    }
+}
+
 fn verify_login(
     party: &Party,
     challenge: &[u8],
-    device: &str,
+    device: &Device,
     stored: &StoredPasskey,
     request: &LoginRequest,
+    login: &DecodedLogin,
 ) -> Result<u32, Failure> {
     let credential = Credential {
         id: decode(&stored.id)?,
         public_key: decode(&stored.public_key)?,
         sign_count: stored.sign_count,
     };
-    let raw_id = decode(&request.raw_id)?;
-    let client_data_json = decode(&request.response.client_data_json)?;
-    let authenticator_data = decode(&request.response.authenticator_data)?;
-    let signature = decode(&request.response.signature)?;
-    let presented_user = request
-        .response
-        .user_handle
-        .as_deref()
-        .map(decode)
-        .transpose()?;
     webauthn::verify_assertion(
         party,
         challenge,
         &credential,
-        user_handle(device),
+        user_handle(&device.id),
         &Assertion {
             response: Response {
                 id: &request.id,
-                raw_id: &raw_id,
+                raw_id: &login.raw_id,
                 kind: &request.r#type,
-                client_data_json: &client_data_json,
+                client_data_json: &login.client_data_json,
             },
-            authenticator_data: &authenticator_data,
-            signature: &signature,
-            user_handle: presented_user.as_deref(),
+            authenticator_data: &login.authenticator_data,
+            signature: &login.signature,
+            user_handle: Some(&login.user_handle),
         },
     )
 }
 
-/// What a successful ceremony returns to the phone.
-pub fn unlocked(session: String) -> Value {
-    json!({ "session": session, "idleMs": SESSION_IDLE.as_millis() as u64 })
+/// "cmdn (<first label of the PC's host name>)", so that passkeys of
+/// several PCs can be told apart.
+fn credential_name(party: &Party) -> String {
+    let host = party.id.split('.').next().unwrap_or(party.id);
+    format!("cmdn ({host})")
 }
 
 impl Remote {
@@ -162,19 +190,11 @@ impl Remote {
         party: &Party,
     ) -> Result<Value, PasskeyError> {
         let mut inner = self.lock();
-        let entry = inner
-            .config
-            .devices
-            .iter()
-            .find(|candidate| candidate.id == device)
-            .ok_or(PasskeyError::Unpaired)?;
-        if entry.passkey.is_some() {
-            return Err(PasskeyError::Exists);
+        if !inner.pending.iter().any(|pending| pending.id == device) {
+            return Err(PasskeyError::Ticket);
         }
-        let name = entry.name.clone();
-        let challenge = inner
-            .unlock
-            .issue(device, Ceremony::Register, Instant::now());
+        let challenge = inner.unlock.issue_register(device, Instant::now());
+        let name = credential_name(party);
         Ok(json!({ "publicKey": {
             "challenge": encode(&challenge),
             "rp": { "id": party.id, "name": "cmdn" },
@@ -184,37 +204,31 @@ impl Remote {
             "attestation": "none",
             "authenticatorSelection": {
                 "userVerification": "required",
-                "residentKey": "discouraged",
-                "requireResidentKey": false,
+                "residentKey": "required",
+                "requireResidentKey": true,
             },
             "excludeCredentials": [],
         }}))
     }
 
-    /// Verifies a new passkey, stores it and returns a session.
+    /// Verifies the pending device's new passkey, makes it a registered
+    /// device and burns its ticket.
     pub(super) fn register_passkey(
         &self,
         device: &str,
         party: &Party,
         request: &RegistrationRequest,
-    ) -> Result<String, PasskeyError> {
+    ) -> Result<Unlocked, PasskeyError> {
         let now = Instant::now();
-        let session = {
+        let unlocked = {
             let mut inner = self.lock();
             let index = inner
-                .config
-                .devices
+                .pending
                 .iter()
-                .position(|candidate| candidate.id == device)
-                .ok_or(PasskeyError::Unpaired)?;
-            // Checked again here so that a stolen token cannot replace the
-            // passkey with an options call made before it existed.
-            if inner.config.devices[index].passkey.is_some() {
-                inner.unlock.take(device, Ceremony::Register, now);
-                return Err(PasskeyError::Exists);
-            }
+                .position(|pending| pending.id == device)
+                .ok_or(PasskeyError::Ticket)?;
             let limited = inner.unlock.limited(device, now);
-            let challenge = inner.unlock.take(device, Ceremony::Register, now);
+            let challenge = inner.unlock.take_register(device, now);
             if limited {
                 return Err(PasskeyError::Limited);
             }
@@ -223,11 +237,12 @@ impl Remote {
                 Some(challenge) => verify_registration(party, &challenge, request)
                     .map_err(PasskeyError::Failed)
                     .and_then(|credential| {
+                        let id = encode(&credential.id);
                         let taken = inner.config.devices.iter().any(|other| {
                             other
                                 .passkey
                                 .as_ref()
-                                .is_some_and(|passkey| passkey.id == encode(&credential.id))
+                                .is_some_and(|passkey| passkey.id == id)
                         });
                         if taken {
                             Err(PasskeyError::Failed(Failure::Credential))
@@ -243,78 +258,59 @@ impl Remote {
                     return Err(error);
                 }
             };
-            let entry = &mut inner.config.devices[index];
-            entry.passkey = Some(StoredPasskey {
-                id: encode(&credential.id),
-                public_key: encode(&credential.public_key),
-                sign_count: credential.sign_count,
+            let pending = inner.pending.remove(index);
+            inner.config.devices.push(Device {
+                id: pending.id.clone(),
+                name: pending.name.clone(),
+                created: pending.created,
+                last_seen: now_ms(),
+                push_subscriptions: Vec::new(),
+                passkey: Some(StoredPasskey {
+                    id: encode(&credential.id),
+                    public_key: encode(&credential.public_key),
+                    sign_count: credential.sign_count,
+                }),
             });
-            entry.last_seen = now_ms();
             let _ = self.save(&inner.config);
-            inner.unlock.open(device, now)
+            Unlocked {
+                session: inner.unlock.open(device, now),
+                id: pending.id,
+                name: pending.name,
+            }
         };
         self.notify_status();
-        Ok(session)
+        self.announce(&unlocked.name);
+        Ok(unlocked)
     }
 
-    pub(super) fn login_options(&self, device: &str, party: &Party) -> Result<Value, PasskeyError> {
-        let mut inner = self.lock();
-        let entry = inner
-            .config
-            .devices
-            .iter()
-            .find(|candidate| candidate.id == device)
-            .ok_or(PasskeyError::Unpaired)?;
-        let id = entry
-            .passkey
-            .as_ref()
-            .ok_or(PasskeyError::Missing)?
-            .id
-            .clone();
-        let challenge = inner.unlock.issue(device, Ceremony::Login, Instant::now());
-        Ok(json!({ "publicKey": {
+    pub(super) fn login_options(&self, party: &Party) -> Value {
+        let challenge = self.lock().unlock.issue_login(Instant::now());
+        json!({ "publicKey": {
             "challenge": encode(&challenge),
             "rpId": party.id,
-            "allowCredentials": [{ "type": "public-key", "id": id }],
             "userVerification": "required",
             "timeout": TIMEOUT_MS,
-        }}))
+        }})
     }
 
-    /// Verifies a passkey login and returns a session.
+    /// Verifies a discoverable passkey login and returns a session for the
+    /// device the credential belongs to.
     pub(super) fn login(
         &self,
-        device: &str,
         party: &Party,
         request: &LoginRequest,
-    ) -> Result<String, PasskeyError> {
+    ) -> Result<Unlocked, PasskeyError> {
+        self.sweep();
         let now = Instant::now();
-        let session = {
+        let unlocked = {
             let mut inner = self.lock();
-            let index = inner
-                .config
-                .devices
-                .iter()
-                .position(|candidate| candidate.id == device)
-                .ok_or(PasskeyError::Unpaired)?;
-            let Some(stored) = inner.config.devices[index].passkey.clone() else {
-                inner.unlock.take(device, Ceremony::Login, now);
-                return Err(PasskeyError::Missing);
-            };
-            let limited = inner.unlock.limited(device, now);
-            let challenge = inner.unlock.take(device, Ceremony::Login, now);
-            if limited {
-                return Err(PasskeyError::Limited);
-            }
-            let verified = match challenge {
-                None => Err(PasskeyError::Challenge),
-                Some(challenge) => verify_login(party, &challenge, device, &stored, request)
-                    .map_err(PasskeyError::Failed),
-            };
-            let sign_count = match verified {
-                Ok(sign_count) => sign_count,
+            let result = self.check_login(&mut inner, party, request, now);
+            let (index, sign_count) = match result {
+                Ok(found) => found,
                 Err(error) => {
-                    inner.unlock.fail(device, now);
+                    if error != PasskeyError::Limited {
+                        inner.unlock.fail(LOGIN, now);
+                    }
                     return Err(error);
                 }
             };
@@ -323,57 +319,86 @@ impl Remote {
                 passkey.sign_count = sign_count;
             }
             entry.last_seen = now_ms();
+            let (id, name) = (entry.id.clone(), entry.name.clone());
             let _ = self.save(&inner.config);
-            inner.unlock.open(device, now)
+            Unlocked {
+                session: inner.unlock.open(&id, now),
+                id,
+                name,
+            }
         };
         self.notify_status();
-        Ok(session)
+        Ok(unlocked)
     }
 
-    fn has_passkey(&self, device: &str) -> bool {
-        self.lock()
-            .config
-            .devices
-            .iter()
-            .any(|candidate| candidate.id == device && candidate.passkey.is_some())
+    /// Returns the index of the device that logged in, and its new counter.
+    fn check_login(
+        &self,
+        inner: &mut super::Inner,
+        party: &Party,
+        request: &LoginRequest,
+        now: Instant,
+    ) -> Result<(usize, u32), PasskeyError> {
+        let login = DecodedLogin::new(request).map_err(PasskeyError::Failed)?;
+        // The challenge is spent by this attempt whatever happens next.
+        let answered = webauthn::client_challenge(&login.client_data_json)
+            .filter(|challenge| inner.unlock.take_login(challenge, now));
+        if inner.unlock.limited(LOGIN, now) {
+            return Err(PasskeyError::Limited);
+        }
+        let challenge = answered.ok_or(PasskeyError::Challenge)?;
+        let mut found = None;
+        for (index, device) in inner.config.devices.iter().enumerate() {
+            let Some(passkey) = &device.passkey else {
+                continue;
+            };
+            let stored = decode(&passkey.id).unwrap_or_default();
+            if bool::from(stored.ct_eq(&login.raw_id)) && found.is_none() {
+                found = Some(index);
+            }
+        }
+        let index = found.ok_or(PasskeyError::UnknownCredential)?;
+        let device = &inner.config.devices[index];
+        let stored = device
+            .passkey
+            .as_ref()
+            .ok_or(PasskeyError::UnknownCredential)?;
+        let sign_count = verify_login(party, &challenge, device, stored, request, &login)
+            .map_err(PasskeyError::Failed)?;
+        Ok((index, sign_count))
     }
 
-    /// Checks the token and session of an API request and counts it as use.
-    pub(super) fn unlocked(&self, token: &str, session: Option<&str>) -> Result<String, Denied> {
-        let device = self.token_device(token).ok_or(Denied::Token)?;
-        let session = session.ok_or(Denied::Session)?;
-        if !self.has_passkey(&device) || !self.lock().unlock.touch(session, &device, Instant::now())
-        {
-            return Err(Denied::Session);
+    /// Checks the session of an API request and counts it as use.
+    pub(super) fn unlocked(&self, session: Option<&str>) -> Option<String> {
+        self.sweep();
+        let device = self.lock().unlock.touch(session?, Instant::now())?;
+        if !self.has_device(&device) {
+            return None;
         }
         self.seen(&device);
-        Ok(device)
+        Some(device)
     }
 
     /// Admits a WebSocket. The session stays alive while the connection does.
-    pub(super) fn connect(
-        self: &Arc<Self>,
-        token: &str,
-        session: &str,
-    ) -> Result<Connection, Denied> {
-        let device = self.token_device(token).ok_or(Denied::Token)?;
-        if !self.has_passkey(&device) {
-            return Err(Denied::Session);
-        }
+    pub(super) fn connect(self: &Arc<Self>, session: &str) -> Option<Connection> {
+        self.sweep();
         let first = {
             let mut inner = self.lock();
-            if !inner.unlock.attach(session, &device, Instant::now()) {
-                return Err(Denied::Session);
+            let device = inner.unlock.attach(session, Instant::now())?;
+            if !inner.config.devices.iter().any(|known| known.id == device) {
+                inner.unlock.detach(session, Instant::now());
+                return None;
             }
             let count = inner.connections.entry(device.clone()).or_default();
             *count += 1;
-            *count == 1
+            (device, *count == 1)
         };
+        let (device, first) = first;
         self.seen(&device);
         if first {
             self.notify_status();
         }
-        Ok(Connection {
+        Some(Connection {
             remote: self.clone(),
             device,
             session: session.into(),
@@ -394,7 +419,7 @@ impl Connection {
         self.remote
             .lock()
             .unlock
-            .touch(&self.session, &self.device, Instant::now());
+            .touch(&self.session, Instant::now());
         self.remote.seen(&self.device);
     }
 }

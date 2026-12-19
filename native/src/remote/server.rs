@@ -21,7 +21,7 @@ use tokio::sync::{broadcast::error::RecvError, mpsc};
 use super::{
     Broadcast, Remote, assets,
     auth::PairError,
-    passkey::{self, Connection, Denied, LoginRequest, PasskeyError, RegistrationRequest},
+    passkey::{Connection, LoginRequest, PasskeyError, RegistrationRequest},
     push,
     tailscale::HTTPS_PORT,
     webauthn::Party,
@@ -125,8 +125,11 @@ fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 
-fn unpaired() -> Response {
-    error(StatusCode::UNAUTHORIZED, "このスマホは登録されていません。")
+fn expired_ticket() -> Response {
+    error(
+        StatusCode::UNAUTHORIZED,
+        "登録の有効期限が切れました。PC で新しいペアリングコードを表示してください。",
+    )
 }
 
 fn locked() -> Response {
@@ -137,47 +140,32 @@ fn locked() -> Response {
         .into_response()
 }
 
-fn bearer(headers: &HeaderMap) -> Option<&str> {
+/// The pending device whose registration ticket the request carries.
+fn ticket(app: &App, headers: &HeaderMap) -> Result<String, Response> {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .map(str::trim)
+        .and_then(|ticket| app.remote.ticket_device(ticket.trim()))
+        .ok_or_else(expired_ticket)
 }
 
-/// The paired device of a request, by its token alone.
-fn device(app: &App, headers: &HeaderMap) -> Result<String, Response> {
-    bearer(headers)
-        .and_then(|token| app.remote.token_device(token))
-        .ok_or_else(unpaired)
-}
-
-/// The device of a request that also carries a live session.
+/// The device of a request that carries a live session.
 fn unlocked(app: &App, headers: &HeaderMap) -> Result<String, Response> {
-    let token = bearer(headers).ok_or_else(unpaired)?;
     let session = headers
         .get(SESSION_HEADER)
         .and_then(|value| value.to_str().ok());
-    app.remote
-        .unlocked(token, session)
-        .map_err(|denied| match denied {
-            Denied::Token => unpaired(),
-            Denied::Session => locked(),
-        })
+    app.remote.unlocked(session).ok_or_else(locked)
 }
 
 fn passkey_error(failure: PasskeyError) -> Response {
     match failure {
-        PasskeyError::Unpaired => unpaired(),
-        PasskeyError::Exists => error(
-            StatusCode::CONFLICT,
-            "このスマホのパスキーはすでに登録されています。",
-        ),
-        PasskeyError::Missing => (
-            StatusCode::CONFLICT,
+        PasskeyError::Ticket => expired_ticket(),
+        PasskeyError::UnknownCredential => (
+            StatusCode::UNAUTHORIZED,
             Json(json!({
-                "error": "このスマホのパスキーがまだ登録されていません。",
-                "needsPasskey": true,
+                "error": "このスマホの登録は解除されています。PCで新しいペアリングコードを表示してください。",
+                "unknownCredential": true,
             })),
         )
             .into_response(),
@@ -205,7 +193,7 @@ fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Response> {
 }
 
 async fn register_options(State(app): State<App>, headers: HeaderMap) -> Response {
-    let device = match device(&app, &headers) {
+    let device = match ticket(&app, &headers) {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -216,7 +204,7 @@ async fn register_options(State(app): State<App>, headers: HeaderMap) -> Respons
 }
 
 async fn register(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
-    let device = match device(&app, &headers) {
+    let device = match ticket(&app, &headers) {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -228,33 +216,22 @@ async fn register(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Re
         .remote
         .register_passkey(&device, &app.gate.party(), &request)
     {
-        Ok(session) => Json(passkey::unlocked(session)).into_response(),
+        Ok(unlocked) => Json(unlocked.to_json()).into_response(),
         Err(failure) => passkey_error(failure),
     }
 }
 
-async fn login_options(State(app): State<App>, headers: HeaderMap) -> Response {
-    let device = match device(&app, &headers) {
-        Ok(device) => device,
-        Err(response) => return response,
-    };
-    match app.remote.login_options(&device, &app.gate.party()) {
-        Ok(options) => Json(options).into_response(),
-        Err(failure) => passkey_error(failure),
-    }
+async fn login_options(State(app): State<App>) -> Response {
+    Json(app.remote.login_options(&app.gate.party())).into_response()
 }
 
-async fn login(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
-    let device = match device(&app, &headers) {
-        Ok(device) => device,
-        Err(response) => return response,
-    };
+async fn login(State(app): State<App>, body: Bytes) -> Response {
     let request: LoginRequest = match parse(&body) {
         Ok(request) => request,
         Err(response) => return response,
     };
-    match app.remote.login(&device, &app.gate.party(), &request) {
-        Ok(session) => Json(passkey::unlocked(session)).into_response(),
+    match app.remote.login(&app.gate.party(), &request) {
+        Ok(unlocked) => Json(unlocked.to_json()).into_response(),
         Err(failure) => passkey_error(failure),
     }
 }
@@ -268,8 +245,8 @@ struct PairRequest {
 
 async fn pair(State(app): State<App>, Json(request): Json<PairRequest>) -> Response {
     match app.remote.pair(&request.code, &request.name) {
-        Ok((token, id, name)) => {
-            Json(json!({ "token": token, "device": { "id": id, "name": name } })).into_response()
+        Ok((ticket, id, name)) => {
+            Json(json!({ "ticket": ticket, "device": { "id": id, "name": name } })).into_response()
         }
         Err(PairError::NoCode) => error(
             StatusCode::BAD_REQUEST,
@@ -308,18 +285,28 @@ async fn subscribe(State(app): State<App>, headers: HeaderMap, body: Bytes) -> R
             "通知の登録内容を読み取れませんでした。",
         );
     }
-    app.remote.set_push(&id, Some(request.subscription));
+    app.remote.add_push(&id, request.subscription);
     Json(json!({})).into_response()
 }
 
-async fn unsubscribe(State(app): State<App>, headers: HeaderMap) -> Response {
-    match unlocked(&app, &headers) {
-        Ok(id) => {
-            app.remote.set_push(&id, None);
-            Json(json!({})).into_response()
-        }
-        Err(response) => response,
-    }
+#[derive(Deserialize)]
+struct UnsubscribeRequest {
+    endpoint: String,
+}
+
+async fn unsubscribe(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    let id = match unlocked(&app, &headers) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    let Ok(request) = serde_json::from_slice::<UnsubscribeRequest>(&body) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "通知の登録内容を読み取れませんでした。",
+        );
+    };
+    app.remote.remove_push(&id, &request.endpoint);
+    Json(json!({})).into_response()
 }
 
 fn image_extension(content_type: &str) -> Option<&'static str> {
@@ -463,33 +450,24 @@ fn close(code: u16, reason: &'static str) -> Message {
 }
 
 /// Reads the `auth` frame and admits the socket.
-async fn first_frame(remote: &Arc<Remote>, socket: &mut WebSocket) -> Result<Connection, Denied> {
+async fn first_frame(remote: &Arc<Remote>, socket: &mut WebSocket) -> Option<Connection> {
     #[derive(Deserialize)]
     struct Auth {
         r#type: String,
-        token: String,
-        #[serde(default)]
-        session: Option<String>,
+        session: String,
     }
     let message = tokio::time::timeout(AUTH_TIMEOUT, socket.recv())
         .await
-        .ok()
-        .flatten()
-        .and_then(Result::ok);
-    let Some(Message::Text(message)) = message else {
-        return Err(Denied::Token);
+        .ok()??
+        .ok()?;
+    let Message::Text(message) = message else {
+        return None;
     };
-    let auth: Auth = serde_json::from_str(&message).map_err(|_| Denied::Token)?;
+    let auth: Auth = serde_json::from_str(&message).ok()?;
     if auth.r#type != "auth" {
-        return Err(Denied::Token);
+        return None;
     }
-    match auth.session {
-        Some(session) => remote.connect(&auth.token, &session),
-        None => match remote.token_device(&auth.token) {
-            Some(_) => Err(Denied::Session),
-            None => Err(Denied::Token),
-        },
-    }
+    remote.connect(&auth.session)
 }
 
 async fn next_event(attachment: &mut Option<Attachment>) -> Option<PaneEvent> {
@@ -592,28 +570,16 @@ async fn handle(
 async fn session(remote: Arc<Remote>, mut socket: WebSocket) {
     // Subscribe first so that a revocation during authentication is not missed.
     let mut broadcasts = remote.broadcast.subscribe();
-    let connection = match first_frame(&remote, &mut socket).await {
-        Ok(connection) => connection,
-        Err(Denied::Token) => {
-            let _ = socket
-                .send(text(
-                    json!({ "type": "error", "message": "このスマホは登録されていません。" }),
-                ))
-                .await;
-            let _ = socket.send(close(CLOSE_UNAUTHORIZED, "unauthorized")).await;
-            return;
-        }
-        Err(Denied::Session) => {
-            let _ = socket
-                .send(text(json!({
-                    "type": "error",
-                    "message": "ロックを解除してください。",
-                    "reauth": true,
-                })))
-                .await;
-            let _ = socket.send(close(CLOSE_LOCKED, "locked")).await;
-            return;
-        }
+    let Some(connection) = first_frame(&remote, &mut socket).await else {
+        let _ = socket
+            .send(text(json!({
+                "type": "error",
+                "message": "ロックを解除してください。",
+                "reauth": true,
+            })))
+            .await;
+        let _ = socket.send(close(CLOSE_LOCKED, "locked")).await;
+        return;
     };
     let device = connection.device.clone();
     let mut attachment: Option<Attachment> = None;

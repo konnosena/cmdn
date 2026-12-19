@@ -48,6 +48,9 @@ const DAY: u64 = 24 * 60 * 60 * 1000;
 const DEFAULT_EXPIRY: Option<u32> = Some(30);
 const EXPIRY_CHOICES: [u32; 3] = [7, 30, 90];
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// How long a redeemed pairing code leaves to register the passkey.
+const TICKET_LIFETIME: Duration = Duration::from_secs(10 * 60);
+const MAX_PUSH: usize = 5;
 
 /// How long to wait before starting again after attempt number `attempt`
 /// failed, or `None` when starting again is not wanted.
@@ -106,13 +109,26 @@ impl Default for Config {
 struct Device {
     id: String,
     name: String,
-    token_hash: String,
     created: u64,
     last_seen: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    push_subscription: Option<Value>,
+    /// One per browser on the phone (Safari and the home-screen app differ).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    push_subscriptions: Vec<Value>,
+    /// Always present; devices from earlier builds without one are dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     passkey: Option<StoredPasskey>,
+}
+
+/// A phone that redeemed a pairing code but has no passkey yet. It lives in
+/// memory only and disappears when its ticket expires.
+struct Pending {
+    id: String,
+    name: String,
+    created: u64,
+    ticket_hash: String,
+    expires: Instant,
+    /// Milliseconds since the Unix epoch.
+    expires_at: u64,
 }
 
 impl Device {
@@ -212,6 +228,7 @@ struct Inner {
     unlock: Unlock,
     /// Open unlocked WebSockets per device.
     connections: HashMap<String, usize>,
+    pending: Vec<Pending>,
 }
 
 impl Inner {
@@ -250,11 +267,14 @@ fn now_ms() -> u64 {
 
 impl Remote {
     pub fn new(profile: PathBuf, terminals: Terminals, emit: Emit) -> Arc<Self> {
-        let config = fs::read(profile.join(CONFIG_FILE))
+        let mut config: Config = fs::read(profile.join(CONFIG_FILE))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        Arc::new(Self {
+        let before = config.devices.len();
+        config.devices.retain(|device| device.passkey.is_some());
+        let stale = config.devices.len() != before;
+        let remote = Arc::new(Self {
             profile,
             terminals,
             emit,
@@ -273,11 +293,17 @@ impl Remote {
                 exited: None,
                 unlock: Unlock::default(),
                 connections: HashMap::new(),
+                pending: Vec::new(),
             }),
             broadcast: broadcast::channel(64).0,
             lifecycle: tokio::sync::Mutex::new(()),
             toast: OnceLock::new(),
-        })
+        });
+        if stale {
+            let inner = remote.lock();
+            let _ = remote.save(&inner.config);
+        }
+        remote
     }
 
     pub fn set_toast(&self, toast: Toast) {
@@ -318,11 +344,21 @@ impl Remote {
                     name: device.name.clone(),
                     created: device.created,
                     last_seen: device.last_seen,
-                    push: device.push_subscription.is_some(),
+                    push: !device.push_subscriptions.is_empty(),
                     connected: inner.connections.contains_key(&device.id),
                     passkey: device.passkey.is_some(),
                     expires_at: device.expires_at(inner.config.expiry_days),
                 })
+                .chain(inner.pending.iter().map(|pending| DeviceStatus {
+                    id: pending.id.clone(),
+                    name: pending.name.clone(),
+                    created: pending.created,
+                    last_seen: pending.created,
+                    push: false,
+                    connected: false,
+                    passkey: false,
+                    expires_at: Some(pending.expires_at),
+                }))
                 .collect(),
         }
     }
@@ -389,9 +425,10 @@ impl Remote {
     }
 
     /// Removes devices that were not used within the expiry period, closing
-    /// their sockets.
+    /// their sockets, and pending devices whose ticket expired.
     fn sweep(&self) {
         let now = now_ms();
+        let instant = Instant::now();
         let expired: Vec<String> = {
             let mut inner = self.lock();
             let days = inner.config.expiry_days;
@@ -402,17 +439,26 @@ impl Remote {
                 .filter(|device| device.expired(days, now))
                 .map(|device| device.id.clone())
                 .collect();
-            if expired.is_empty() {
+            let lapsed: Vec<String> = inner
+                .pending
+                .iter()
+                .filter(|pending| pending.expires <= instant)
+                .map(|pending| pending.id.clone())
+                .collect();
+            if expired.is_empty() && lapsed.is_empty() {
                 return;
             }
+            inner.pending.retain(|pending| pending.expires > instant);
             inner
                 .config
                 .devices
                 .retain(|device| !expired.contains(&device.id));
-            for id in &expired {
+            for id in expired.iter().chain(&lapsed) {
                 inner.unlock.forget(id);
             }
-            let _ = self.save(&inner.config);
+            if !expired.is_empty() {
+                let _ = self.save(&inner.config);
+            }
             expired
         };
         for id in expired {
@@ -672,6 +718,7 @@ impl Remote {
     pub fn revoke(&self, id: &str) -> Result<RemoteStatus, String> {
         {
             let mut inner = self.lock();
+            inner.pending.retain(|pending| pending.id != id);
             inner.config.devices.retain(|device| device.id != id);
             inner.unlock.forget(id);
             self.save(&inner.config)?;
@@ -774,7 +821,12 @@ impl Remote {
                 .config
                 .devices
                 .iter()
-                .filter_map(|device| Some((device.id.clone(), device.push_subscription.clone()?)))
+                .flat_map(|device| {
+                    device
+                        .push_subscriptions
+                        .iter()
+                        .map(|subscription| (device.id.clone(), subscription.clone()))
+                })
                 .collect();
             if subscriptions.is_empty() {
                 return;
@@ -797,39 +849,23 @@ impl Remote {
     }
 
     fn forget_subscription(&self, device: &str, subscription: &Value) {
-        {
-            let mut inner = self.lock();
-            let Some(device) = inner
-                .config
-                .devices
-                .iter_mut()
-                .find(|candidate| candidate.id == device)
-            else {
-                return;
-            };
-            if device.push_subscription.as_ref() != Some(subscription) {
-                return;
-            }
-            device.push_subscription = None;
-            let _ = self.save(&inner.config);
+        if let Some(endpoint) = subscription["endpoint"].as_str() {
+            self.remove_push(device, endpoint);
         }
-        self.notify_status();
     }
 
-    /// Returns the device that owns `token`, after removing expired devices.
-    /// A token alone does not count as use.
-    fn token_device(&self, token: &str) -> Option<String> {
+    /// Returns the pending device that holds `ticket`.
+    fn ticket_device(&self, ticket: &str) -> Option<String> {
         self.sweep();
         let inner = self.lock();
         let index = auth::find_token(
-            token,
+            ticket,
             inner
-                .config
-                .devices
+                .pending
                 .iter()
-                .map(|device| device.token_hash.as_str()),
+                .map(|pending| pending.ticket_hash.as_str()),
         )?;
-        Some(inner.config.devices[index].id.clone())
+        Some(inner.pending[index].id.clone())
     }
 
     fn has_device(&self, id: &str) -> bool {
@@ -862,12 +898,14 @@ impl Remote {
         self.notify_status();
     }
 
-    /// Registers a phone that knows the pairing code, and returns its token.
+    /// Accepts a phone that knows the pairing code as a pending device, and
+    /// returns the ticket that lets it register its passkey.
     fn pair(&self, code: &str, name: &str) -> Result<(String, String, String), PairError> {
-        let (token, id, name) = {
+        let (ticket, id, name) = {
             let mut inner = self.lock();
-            auth::redeem(&mut inner.pairing, code, Instant::now())?;
-            let token = auth::new_token();
+            let now = Instant::now();
+            auth::redeem(&mut inner.pairing, code, now)?;
+            let ticket = auth::new_token();
             let id = auth::new_id();
             let name: String = name.trim().chars().take(60).collect();
             let name = if name.is_empty() {
@@ -875,29 +913,33 @@ impl Remote {
             } else {
                 name
             };
-            let now = now_ms();
-            inner.config.devices.push(Device {
+            let created = now_ms();
+            inner.pending.push(Pending {
                 id: id.clone(),
                 name: name.clone(),
-                token_hash: auth::hash_token(&token),
-                created: now,
-                last_seen: now,
-                push_subscription: None,
-                passkey: None,
+                created,
+                ticket_hash: auth::hash_token(&ticket),
+                expires: now + TICKET_LIFETIME,
+                expires_at: created + TICKET_LIFETIME.as_millis() as u64,
             });
-            let _ = self.save(&inner.config);
-            (token, id, name)
+            (ticket, id, name)
         };
         self.notify_status();
-        if let Some(toast) = self.toast.get().cloned() {
-            let body = format!("新しいスマホ「{name}」を登録しました");
-            // A notification problem must never hold up pairing.
-            thread::spawn(move || toast(body));
-        }
-        Ok((token, id, name))
+        Ok((ticket, id, name))
     }
 
-    fn set_push(&self, device: &str, subscription: Option<Value>) {
+    /// Shows a Windows notification about a newly registered phone.
+    fn announce(&self, name: &str) {
+        if let Some(toast) = self.toast.get().cloned() {
+            let body = format!("新しいスマホ「{name}」を登録しました");
+            // A notification problem must never hold up registration.
+            thread::spawn(move || toast(body));
+        }
+    }
+
+    /// Adds a push subscription, replacing one with the same endpoint and
+    /// dropping the oldest beyond the limit.
+    fn add_push(&self, device: &str, subscription: Value) {
         {
             let mut inner = self.lock();
             let Some(entry) = inner
@@ -908,7 +950,36 @@ impl Remote {
             else {
                 return;
             };
-            entry.push_subscription = subscription;
+            let endpoint = subscription["endpoint"].clone();
+            entry
+                .push_subscriptions
+                .retain(|existing| existing["endpoint"] != endpoint);
+            entry.push_subscriptions.push(subscription);
+            let excess = entry.push_subscriptions.len().saturating_sub(MAX_PUSH);
+            entry.push_subscriptions.drain(..excess);
+            let _ = self.save(&inner.config);
+        }
+        self.notify_status();
+    }
+
+    fn remove_push(&self, device: &str, endpoint: &str) {
+        {
+            let mut inner = self.lock();
+            let Some(entry) = inner
+                .config
+                .devices
+                .iter_mut()
+                .find(|candidate| candidate.id == device)
+            else {
+                return;
+            };
+            let before = entry.push_subscriptions.len();
+            entry
+                .push_subscriptions
+                .retain(|existing| existing["endpoint"].as_str() != Some(endpoint));
+            if entry.push_subscriptions.len() == before {
+                return;
+            }
             let _ = self.save(&inner.config);
         }
         self.notify_status();

@@ -155,11 +155,14 @@ fn device(id: &str, last_seen: u64) -> Device {
     Device {
         id: id.into(),
         name: id.into(),
-        token_hash: auth::hash_token(id),
         created: last_seen,
         last_seen,
-        push_subscription: None,
-        passkey: None,
+        push_subscriptions: Vec::new(),
+        passkey: Some(StoredPasskey {
+            id: b64(id.as_bytes()),
+            public_key: String::new(),
+            sign_count: 0,
+        }),
     }
 }
 
@@ -192,14 +195,11 @@ fn devices_expire_after_last_use() {
     };
     assert_eq!(ids(&remote), ["recent", "new"]);
     assert!(matches!(revoked.try_recv(), Ok(Broadcast::Revoked(id, _)) if id == "old"));
-    assert!(!remote.lock().unlock.touch(&session, "old", Instant::now()));
+    assert_eq!(remote.unlocked(Some(&session)), None);
     assert_eq!(*count.lock().unwrap(), 1);
     let saved: Config =
         serde_json::from_slice(&fs::read(profile.path().join(CONFIG_FILE)).unwrap()).unwrap();
     assert_eq!(saved.devices.len(), 2);
-    // A token of a removed device no longer works.
-    assert_eq!(remote.token_device("old"), None);
-    assert_eq!(remote.token_device("new").as_deref(), Some("new"));
 
     // Without a limit nothing expires.
     let status = remote.set_expiry(None).unwrap();
@@ -221,6 +221,68 @@ fn devices_expire_after_last_use() {
     assert_eq!(ids(&remote), ["new"]);
 }
 
+#[test]
+fn devices_without_a_passkey_are_dropped_on_load() {
+    let profile = tempfile::tempdir().unwrap();
+    let now = now_ms();
+    fs::write(
+        profile.path().join(CONFIG_FILE),
+        json!({
+            "enabled": false,
+            "devices": [
+                { "id": "old", "name": "old", "tokenHash": "x", "created": now, "lastSeen": now },
+                serde_json::to_value(device("new", now)).unwrap(),
+            ],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let remote = Remote::new(
+        profile.path().into(),
+        Terminals::default(),
+        Arc::new(|_, _| {}),
+    );
+    let ids: Vec<_> = remote.status().devices.into_iter().map(|d| d.id).collect();
+    assert_eq!(ids, ["new"]);
+    let saved: Config =
+        serde_json::from_slice(&fs::read(profile.path().join(CONFIG_FILE)).unwrap()).unwrap();
+    assert_eq!(saved.devices.len(), 1);
+}
+
+#[test]
+fn push_subscriptions_are_a_short_list() {
+    let (_profile, remote, _count) = counting_remote();
+    remote.lock().config.devices.push(device("a", now_ms()));
+    let subscription = |n: usize| json!({ "endpoint": format!("https://push.example/{n}") });
+    for n in 0..7 {
+        remote.add_push("a", subscription(n));
+    }
+    // The same endpoint again replaces the earlier entry.
+    remote.add_push("a", subscription(6));
+    let endpoints = |remote: &Remote| -> Vec<String> {
+        remote.lock().config.devices[0]
+            .push_subscriptions
+            .iter()
+            .map(|s| s["endpoint"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let expected: Vec<String> = (2..7)
+        .map(|n| format!("https://push.example/{n}"))
+        .collect();
+    assert_eq!(endpoints(&remote), expected);
+    remote.remove_push("a", "https://push.example/4");
+    remote.forget_subscription("a", &subscription(2));
+    assert_eq!(
+        endpoints(&remote),
+        [
+            "https://push.example/3",
+            "https://push.example/5",
+            "https://push.example/6"
+        ]
+    );
+    assert!(remote.status().devices[0].push);
+}
+
 const RP_ID: &str = "pc.tailnet.ts.net";
 const ORIGIN: &str = "https://pc.tailnet.ts.net:8443";
 const PARTY: webauthn::Party = webauthn::Party {
@@ -233,13 +295,14 @@ fn b64(bytes: &[u8]) -> String {
 }
 
 use base64ct::Encoding;
+use passkey::{LoginRequest, PasskeyError, RegistrationRequest};
 
 fn challenge(options: &Value) -> Vec<u8> {
     base64ct::Base64UrlUnpadded::decode_vec(options["publicKey"]["challenge"].as_str().unwrap())
         .unwrap()
 }
 
-fn registration(authenticator: &Authenticator, options: &Value) -> passkey::RegistrationRequest {
+fn registration(authenticator: &Authenticator, options: &Value) -> RegistrationRequest {
     let (client, object) = authenticator.create(RP_ID, ORIGIN, &challenge(options));
     serde_json::from_value(json!({
         "id": b64(&authenticator.id),
@@ -253,8 +316,8 @@ fn registration(authenticator: &Authenticator, options: &Value) -> passkey::Regi
 fn assertion(
     authenticator: &mut Authenticator,
     options: &Value,
-    user: &str,
-) -> passkey::LoginRequest {
+    user: Option<&str>,
+) -> LoginRequest {
     let (client, data, signature) = authenticator.get(RP_ID, ORIGIN, &challenge(options));
     serde_json::from_value(json!({
         "id": b64(&authenticator.id),
@@ -264,7 +327,7 @@ fn assertion(
             "clientDataJSON": b64(&client),
             "authenticatorData": b64(&data),
             "signature": b64(&signature),
-            "userHandle": b64(user.as_bytes()),
+            "userHandle": user.map(|user| b64(user.as_bytes())),
         },
     }))
     .unwrap()
@@ -275,11 +338,11 @@ struct Paired {
     remote: Arc<Remote>,
     statuses: Arc<Mutex<usize>>,
     toasts: Arc<Mutex<Vec<String>>>,
-    token: String,
+    ticket: String,
     id: String,
 }
 
-/// A remote with one paired phone.
+/// A remote with one phone that redeemed a pairing code.
 fn paired() -> Paired {
     let (profile, remote, statuses) = counting_remote();
     let toasts = Arc::new(Mutex::new(Vec::new()));
@@ -288,176 +351,251 @@ fn paired() -> Paired {
     let pairing = auth::Pairing::new(Instant::now());
     let code = pairing.code().to_string();
     remote.lock().pairing = Some(pairing);
-    let (token, id, _) = remote.pair(&code, "<Pixel> & 9").unwrap();
+    let (ticket, id, _) = remote.pair(&code, "<Pixel> & 9").unwrap();
     Paired {
         _profile: profile,
         remote,
         statuses,
         toasts,
-        token,
+        ticket,
         id,
     }
 }
 
-#[test]
-fn pairing_shows_a_notification() {
-    let Paired { toasts, .. } = paired();
+/// Registers a passkey for the paired phone and returns the first session.
+fn register(paired: &Paired, authenticator: &Authenticator) -> passkey::Unlocked {
+    let device = paired.remote.ticket_device(&paired.ticket).unwrap();
+    let options = paired.remote.register_options(&device, &PARTY).unwrap();
+    paired
+        .remote
+        .register_passkey(&device, &PARTY, &registration(authenticator, &options))
+        .unwrap()
+}
+
+fn wait_for_toast(toasts: &Mutex<Vec<String>>) -> Vec<String> {
     let deadline = Instant::now() + Duration::from_secs(5);
     while toasts.lock().unwrap().is_empty() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(
-        *toasts.lock().unwrap(),
-        ["新しいスマホ「<Pixel> & 9」を登録しました"]
-    );
+    toasts.lock().unwrap().clone()
 }
 
 #[test]
-fn passkey_unlocks_a_paired_phone() {
-    use passkey::{Denied, PasskeyError};
-    let Paired {
-        remote, token, id, ..
-    } = paired();
-    // The token alone opens nothing.
-    assert_eq!(remote.unlocked(&token, None), Err(Denied::Session));
-    assert_eq!(remote.unlocked(&token, Some("guess")), Err(Denied::Session));
-    assert_eq!(remote.unlocked("wrong", None), Err(Denied::Token));
+fn ticket_registers_a_passkey_once() {
+    let paired = paired();
+    let remote = &paired.remote;
+    // Pending until the passkey exists, and no notification yet.
+    let status = remote.status();
+    assert_eq!(status.devices.len(), 1);
+    assert!(!status.devices[0].passkey);
+    assert!(status.devices[0].expires_at.is_some());
+    assert!(paired.toasts.lock().unwrap().is_empty());
+    assert_eq!(remote.ticket_device("wrong"), None);
     assert_eq!(
-        remote.login_options(&id, &PARTY),
-        Err(PasskeyError::Missing)
+        remote.ticket_device(&paired.ticket).as_deref(),
+        Some(paired.id.as_str())
     );
-    assert!(!remote.status().devices[0].passkey);
+    // The ticket is no session.
+    assert_eq!(remote.unlocked(Some(&paired.ticket)), None);
+    assert!(remote.connect(&paired.ticket).is_none());
 
-    let options = remote.register_options(&id, &PARTY).unwrap();
+    let options = remote.register_options(&paired.id, &PARTY).unwrap();
     let key = &options["publicKey"];
     assert_eq!(key["rp"]["id"], RP_ID);
     assert_eq!(key["pubKeyCredParams"][0]["alg"], -7);
+    assert_eq!(key["authenticatorSelection"]["residentKey"], "required");
     assert_eq!(
         key["authenticatorSelection"]["userVerification"],
         "required"
     );
-    assert_eq!(key["user"]["id"], b64(id.as_bytes()));
-    let mut authenticator = Authenticator::new();
+    assert_eq!(key["user"]["id"], b64(paired.id.as_bytes()));
+    assert_eq!(key["user"]["name"], "cmdn (pc)");
+    let authenticator = Authenticator::new();
     let request = registration(&authenticator, &options);
-    let session = remote.register_passkey(&id, &PARTY, &request).unwrap();
-    assert!(remote.status().devices[0].passkey);
-    assert_eq!(remote.unlocked(&token, Some(&session)), Ok(id.clone()));
-    // The same response again, and another registration over the passkey.
+    let unlocked = remote
+        .register_passkey(&paired.id, &PARTY, &request)
+        .unwrap();
+    assert_eq!(unlocked.id, paired.id);
+    assert_eq!(unlocked.name, "<Pixel> & 9");
+    assert_eq!(unlocked.to_json()["idleMs"], 900_000);
+    assert_eq!(unlocked.to_json()["device"]["id"], paired.id.as_str());
     assert_eq!(
-        remote.register_passkey(&id, &PARTY, &request),
-        Err(PasskeyError::Exists)
+        remote.unlocked(Some(&unlocked.session)),
+        Some(paired.id.clone())
     );
+    let status = remote.status();
+    assert!(status.devices[0].passkey);
     assert_eq!(
-        remote.register_options(&id, &PARTY),
-        Err(PasskeyError::Exists)
+        wait_for_toast(&paired.toasts),
+        ["新しいスマホ「<Pixel> & 9」を登録しました"]
     );
 
-    let options = remote.login_options(&id, &PARTY).unwrap();
-    assert_eq!(options["publicKey"]["rpId"], RP_ID);
+    // The ticket is burnt: it cannot register again or replace the passkey.
+    assert_eq!(remote.ticket_device(&paired.ticket), None);
     assert_eq!(
-        options["publicKey"]["allowCredentials"][0]["id"],
-        b64(&authenticator.id)
+        remote.register_options(&paired.id, &PARTY),
+        Err(PasskeyError::Ticket)
     );
-    let request = assertion(&mut authenticator, &options, &id);
-    let second = remote.login(&id, &PARTY, &request).unwrap();
-    assert_ne!(second, session);
-    assert_eq!(remote.unlocked(&token, Some(&second)), Ok(id.clone()));
-    // A replayed login has no challenge left.
     assert_eq!(
-        remote.login(&id, &PARTY, &request),
-        Err(PasskeyError::Challenge)
+        remote.register_passkey(&paired.id, &PARTY, &request),
+        Err(PasskeyError::Ticket)
     );
-    // Revoking drops the sessions with the device.
-    remote.revoke(&id).unwrap();
-    assert_eq!(remote.unlocked(&token, Some(&second)), Err(Denied::Token));
 }
 
 #[test]
-fn challenges_are_bound_to_their_ceremony() {
-    use passkey::PasskeyError;
-    let Paired { remote, id, .. } = paired();
-    let mut authenticator = Authenticator::new();
-    let options = remote.register_options(&id, &PARTY).unwrap();
-    remote
-        .register_passkey(&id, &PARTY, &registration(&authenticator, &options))
-        .unwrap();
-    // A login answered with a challenge issued for another device or
-    // after a newer one replaced it fails.
-    let stale = remote.login_options(&id, &PARTY).unwrap();
-    let fresh = remote.login_options(&id, &PARTY).unwrap();
+fn tickets_expire_with_their_pending_device() {
+    let paired = paired();
+    let remote = &paired.remote;
+    let options = remote.register_options(&paired.id, &PARTY).unwrap();
+    remote.lock().pending[0].expires = Instant::now();
+    assert_eq!(remote.ticket_device(&paired.ticket), None);
+    assert!(remote.status().devices.is_empty());
     assert_eq!(
-        remote.login(&id, &PARTY, &assertion(&mut authenticator, &stale, &id)),
+        remote.register_passkey(
+            &paired.id,
+            &PARTY,
+            &registration(&Authenticator::new(), &options)
+        ),
+        Err(PasskeyError::Ticket)
+    );
+}
+
+#[test]
+fn registration_is_verified() {
+    let paired = paired();
+    let remote = &paired.remote;
+    let authenticator = Authenticator::new();
+    // A response to a stale challenge fails and spends the current one.
+    let stale = remote.register_options(&paired.id, &PARTY).unwrap();
+    let fresh = remote.register_options(&paired.id, &PARTY).unwrap();
+    assert_eq!(
+        remote.register_passkey(&paired.id, &PARTY, &registration(&authenticator, &stale)),
         Err(PasskeyError::Failed(webauthn::Failure::Challenge))
     );
-    // That attempt spent the fresh challenge too.
     assert_eq!(
-        remote.login(&id, &PARTY, &assertion(&mut authenticator, &fresh, &id)),
+        remote.register_passkey(&paired.id, &PARTY, &registration(&authenticator, &fresh)),
         Err(PasskeyError::Challenge)
     );
-    // An expired challenge.
-    let options = remote.login_options(&id, &PARTY).unwrap();
-    remote.lock().unlock = unlock::Unlock::default();
+    // Still pending, so a correct attempt works.
+    register(&paired, &authenticator);
+}
+
+#[test]
+fn discoverable_login_finds_the_device() {
+    let paired = paired();
+    let remote = &paired.remote;
+    let mut authenticator = Authenticator::new();
+    let first = register(&paired, &authenticator);
+
+    let options = remote.login_options(&PARTY);
+    assert_eq!(options["publicKey"]["rpId"], RP_ID);
+    assert!(options["publicKey"].get("allowCredentials").is_none());
+    let request = assertion(&mut authenticator, &options, Some(&paired.id));
+    let unlocked = remote.login(&PARTY, &request).unwrap();
+    assert_eq!(unlocked.id, paired.id);
+    assert_ne!(unlocked.session, first.session);
     assert_eq!(
-        remote.login(&id, &PARTY, &assertion(&mut authenticator, &options, &id)),
-        Err(PasskeyError::Challenge)
+        remote.unlocked(Some(&unlocked.session)),
+        Some(paired.id.clone())
+    );
+    assert_eq!(
+        remote.lock().config.devices[0]
+            .passkey
+            .as_ref()
+            .unwrap()
+            .sign_count,
+        1
+    );
+
+    // A replayed login has no challenge left.
+    assert_eq!(remote.login(&PARTY, &request), Err(PasskeyError::Challenge));
+    // The user handle must name the credential's device.
+    let options = remote.login_options(&PARTY);
+    assert_eq!(
+        remote.login(
+            &PARTY,
+            &assertion(&mut authenticator, &options, Some("someone"))
+        ),
+        Err(PasskeyError::Failed(webauthn::Failure::Credential))
+    );
+    let options = remote.login_options(&PARTY);
+    assert_eq!(
+        remote.login(&PARTY, &assertion(&mut authenticator, &options, None)),
+        Err(PasskeyError::Failed(webauthn::Failure::Credential))
+    );
+    // A passkey nobody registered.
+    let options = remote.login_options(&PARTY);
+    assert_eq!(
+        remote.login(
+            &PARTY,
+            &assertion(&mut Authenticator::new(), &options, Some(&paired.id))
+        ),
+        Err(PasskeyError::UnknownCredential)
+    );
+
+    // Revoking drops the sessions; the passkey is then unknown.
+    remote.revoke(&paired.id).unwrap();
+    assert_eq!(remote.unlocked(Some(&unlocked.session)), None);
+    let options = remote.login_options(&PARTY);
+    assert_eq!(
+        remote.login(
+            &PARTY,
+            &assertion(&mut authenticator, &options, Some(&paired.id))
+        ),
+        Err(PasskeyError::UnknownCredential)
     );
 }
 
 #[test]
-fn failed_checks_are_rate_limited() {
-    use passkey::PasskeyError;
-    let Paired { remote, id, .. } = paired();
+fn failed_logins_are_rate_limited_globally() {
+    let paired = paired();
+    let remote = &paired.remote;
     let mut authenticator = Authenticator::new();
-    let options = remote.register_options(&id, &PARTY).unwrap();
-    remote
-        .register_passkey(&id, &PARTY, &registration(&authenticator, &options))
-        .unwrap();
+    register(&paired, &authenticator);
     let mut impostor = Authenticator::new();
     impostor.id = authenticator.id.clone();
     for _ in 0..10 {
-        let options = remote.login_options(&id, &PARTY).unwrap();
+        let options = remote.login_options(&PARTY);
         assert_eq!(
-            remote.login(&id, &PARTY, &assertion(&mut impostor, &options, &id)),
+            remote.login(
+                &PARTY,
+                &assertion(&mut impostor, &options, Some(&paired.id))
+            ),
             Err(PasskeyError::Failed(webauthn::Failure::Signature))
         );
     }
-    let options = remote.login_options(&id, &PARTY).unwrap();
+    let options = remote.login_options(&PARTY);
     assert_eq!(
-        remote.login(&id, &PARTY, &assertion(&mut authenticator, &options, &id)),
+        remote.login(
+            &PARTY,
+            &assertion(&mut authenticator, &options, Some(&paired.id))
+        ),
         Err(PasskeyError::Limited)
+    );
+    // The limited attempt spent its challenge too.
+    remote.lock().unlock = unlock::Unlock::default();
+    assert_eq!(
+        remote.login(
+            &PARTY,
+            &assertion(&mut authenticator, &options, Some(&paired.id))
+        ),
+        Err(PasskeyError::Challenge)
     );
 }
 
 #[test]
 fn open_sockets_are_reported() {
-    use passkey::Denied;
-    let Paired {
-        _profile,
-        remote,
-        statuses,
-        token,
-        id,
-        ..
-    } = paired();
-    let authenticator = Authenticator::new();
-    let options = remote.register_options(&id, &PARTY).unwrap();
-    let session = remote
-        .register_passkey(&id, &PARTY, &registration(&authenticator, &options))
-        .unwrap();
+    let paired = paired();
+    let remote = &paired.remote;
+    let session = register(&paired, &Authenticator::new()).session;
     let connected = || remote.status().devices[0].connected;
-    let emitted = || *statuses.lock().unwrap();
-    assert!(matches!(
-        remote.connect("wrong", &session),
-        Err(Denied::Token)
-    ));
-    assert!(matches!(
-        remote.connect(&token, "wrong"),
-        Err(Denied::Session)
-    ));
+    let emitted = || *paired.statuses.lock().unwrap();
+    assert!(remote.connect("wrong").is_none());
     assert!(!connected());
     let before = emitted();
-    let first = remote.connect(&token, &session).unwrap();
-    let second = remote.connect(&token, &session).unwrap();
+    let first = remote.connect(&session).unwrap();
+    let second = remote.connect(&session).unwrap();
+    assert_eq!(first.device, paired.id);
     assert!(connected());
     assert_eq!(emitted(), before + 1);
     drop(first);
@@ -467,7 +605,7 @@ fn open_sockets_are_reported() {
     assert!(!connected());
     assert_eq!(emitted(), before + 2);
     // The session outlives the sockets until it is idle.
-    assert_eq!(remote.unlocked(&token, Some(&session)), Ok(id));
+    assert_eq!(remote.unlocked(Some(&session)), Some(paired.id.clone()));
 }
 
 /// Publishes a cmd terminal through `tailscale serve` for an outside client to

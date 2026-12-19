@@ -7,6 +7,7 @@ use std::{
 };
 
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 use super::auth::{new_token, random_bytes};
 
@@ -14,17 +15,28 @@ pub const CHALLENGE_LIFETIME: Duration = Duration::from_secs(2 * 60);
 pub const SESSION_IDLE: Duration = Duration::from_secs(15 * 60);
 const FAILURE_WINDOW: Duration = Duration::from_secs(10 * 60);
 const MAX_FAILURES: usize = 10;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ceremony {
-    Register,
-    Login,
-}
+/// Login challenges are not tied to a device, so only this many are kept.
+const MAX_LOGIN_CHALLENGES: usize = 32;
+/// The failure counter that every login shares. Device ids are base64url,
+/// so they never collide with it.
+pub const LOGIN: &str = "*login";
 
 struct Challenge {
-    ceremony: Ceremony,
     bytes: [u8; 32],
     issued: Instant,
+}
+
+impl Challenge {
+    fn new(now: Instant) -> Self {
+        Self {
+            bytes: random_bytes(),
+            issued: now,
+        }
+    }
+
+    fn fresh(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.issued) < CHALLENGE_LIFETIME
+    }
 }
 
 struct Session {
@@ -42,8 +54,9 @@ impl Session {
 
 #[derive(Default)]
 pub struct Unlock {
-    /// At most one outstanding challenge per device.
-    challenges: HashMap<String, Challenge>,
+    /// At most one outstanding registration challenge per pending device.
+    register: HashMap<String, Challenge>,
+    login: VecDeque<Challenge>,
     /// Keyed by the SHA-256 hash of the session token.
     sessions: HashMap<[u8; 32], Session>,
     failures: HashMap<String, VecDeque<Instant>>,
@@ -54,31 +67,45 @@ fn key(session: &str) -> [u8; 32] {
 }
 
 impl Unlock {
-    /// Issues a challenge for `device`, replacing any earlier one.
-    pub fn issue(&mut self, device: &str, ceremony: Ceremony, now: Instant) -> [u8; 32] {
-        let bytes = random_bytes();
-        self.challenges.insert(
-            device.into(),
-            Challenge {
-                ceremony,
-                bytes,
-                issued: now,
-            },
-        );
+    /// Issues a registration challenge for `device`, replacing any earlier one.
+    pub fn issue_register(&mut self, device: &str, now: Instant) -> [u8; 32] {
+        let challenge = Challenge::new(now);
+        let bytes = challenge.bytes;
+        self.register.insert(device.into(), challenge);
         bytes
     }
 
-    /// Consumes the device's challenge. It is gone afterwards whether or not
-    /// it was valid for this ceremony.
-    pub fn take(&mut self, device: &str, ceremony: Ceremony, now: Instant) -> Option<[u8; 32]> {
-        let challenge = self.challenges.remove(device)?;
-        (challenge.ceremony == ceremony
-            && now.saturating_duration_since(challenge.issued) < CHALLENGE_LIFETIME)
-            .then_some(challenge.bytes)
+    /// Consumes the device's registration challenge, valid or not.
+    pub fn take_register(&mut self, device: &str, now: Instant) -> Option<[u8; 32]> {
+        let challenge = self.register.remove(device)?;
+        challenge.fresh(now).then_some(challenge.bytes)
     }
 
-    fn recent_failures(&mut self, device: &str, now: Instant) -> usize {
-        let Some(failures) = self.failures.get_mut(device) else {
+    pub fn issue_login(&mut self, now: Instant) -> [u8; 32] {
+        self.login.retain(|challenge| challenge.fresh(now));
+        if self.login.len() >= MAX_LOGIN_CHALLENGES {
+            self.login.pop_front();
+        }
+        let challenge = Challenge::new(now);
+        let bytes = challenge.bytes;
+        self.login.push_back(challenge);
+        bytes
+    }
+
+    /// Consumes the login challenge the phone answered, if it is outstanding
+    /// and unexpired.
+    pub fn take_login(&mut self, presented: &[u8], now: Instant) -> bool {
+        let found = self
+            .login
+            .iter()
+            .position(|challenge| bool::from(challenge.bytes.ct_eq(presented)));
+        found
+            .and_then(|index| self.login.remove(index))
+            .is_some_and(|challenge| challenge.fresh(now))
+    }
+
+    fn recent_failures(&mut self, key: &str, now: Instant) -> usize {
+        let Some(failures) = self.failures.get_mut(key) else {
             return 0;
         };
         while failures
@@ -89,21 +116,19 @@ impl Unlock {
         }
         let count = failures.len();
         if count == 0 {
-            self.failures.remove(device);
+            self.failures.remove(key);
         }
         count
     }
 
-    /// Whether the device failed too many passkey checks recently.
-    pub fn limited(&mut self, device: &str, now: Instant) -> bool {
-        self.recent_failures(device, now) >= MAX_FAILURES
+    /// Whether too many passkey checks failed recently for `key`: a pending
+    /// device for registrations, or `LOGIN` for every login.
+    pub fn limited(&mut self, key: &str, now: Instant) -> bool {
+        self.recent_failures(key, now) >= MAX_FAILURES
     }
 
-    pub fn fail(&mut self, device: &str, now: Instant) {
-        self.failures
-            .entry(device.into())
-            .or_default()
-            .push_back(now);
+    pub fn fail(&mut self, key: &str, now: Instant) {
+        self.failures.entry(key.into()).or_default().push_back(now);
     }
 
     /// Starts a session for a device that just proved its passkey.
@@ -123,34 +148,28 @@ impl Unlock {
 
     fn purge(&mut self, now: Instant) {
         self.sessions.retain(|_, session| !session.expired(now));
-        self.challenges.retain(|_, challenge| {
-            now.saturating_duration_since(challenge.issued) < CHALLENGE_LIFETIME
-        });
+        self.register.retain(|_, challenge| challenge.fresh(now));
+        self.login.retain(|challenge| challenge.fresh(now));
     }
 
-    fn session(&mut self, token: &str, device: &str, now: Instant) -> Option<&mut Session> {
+    fn session(&mut self, token: &str, now: Instant) -> Option<&mut Session> {
         self.purge(now);
-        self.sessions
-            .get_mut(&key(token))
-            .filter(|session| session.device == device)
+        self.sessions.get_mut(&key(token))
     }
 
-    /// Checks that `token` is a live session of `device` and counts this as
-    /// activity.
-    pub fn touch(&mut self, token: &str, device: &str, now: Instant) -> bool {
-        self.session(token, device, now)
-            .map(|session| session.active = now)
-            .is_some()
+    /// Returns the device of a live session and counts this as activity.
+    pub fn touch(&mut self, token: &str, now: Instant) -> Option<String> {
+        let session = self.session(token, now)?;
+        session.active = now;
+        Some(session.device.clone())
     }
 
     /// Like `touch`, and keeps the session alive until `detach`.
-    pub fn attach(&mut self, token: &str, device: &str, now: Instant) -> bool {
-        self.session(token, device, now)
-            .map(|session| {
-                session.active = now;
-                session.sockets += 1;
-            })
-            .is_some()
+    pub fn attach(&mut self, token: &str, now: Instant) -> Option<String> {
+        let session = self.session(token, now)?;
+        session.active = now;
+        session.sockets += 1;
+        Some(session.device.clone())
     }
 
     pub fn detach(&mut self, token: &str, now: Instant) {
@@ -163,13 +182,14 @@ impl Unlock {
     /// Drops everything about a device that was revoked or expired.
     pub fn forget(&mut self, device: &str) {
         self.sessions.retain(|_, session| session.device != device);
-        self.challenges.remove(device);
+        self.register.remove(device);
         self.failures.remove(device);
     }
 
     pub fn clear(&mut self) {
         self.sessions.clear();
-        self.challenges.clear();
+        self.register.clear();
+        self.login.clear();
     }
 
     #[cfg(test)]
@@ -183,39 +203,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn challenges_are_single_use_and_bound() {
+    fn registration_challenges_are_single_use_and_per_device() {
         let now = Instant::now();
         let mut unlock = Unlock::default();
-        let issued = unlock.issue("a", Ceremony::Login, now);
-        assert_eq!(unlock.take("a", Ceremony::Login, now), Some(issued));
-        assert_eq!(unlock.take("a", Ceremony::Login, now), None);
-
-        // Another device cannot use it, and it is not spent by the attempt.
-        unlock.issue("a", Ceremony::Login, now);
-        assert_eq!(unlock.take("b", Ceremony::Login, now), None);
-        // The wrong ceremony spends it.
-        assert_eq!(unlock.take("a", Ceremony::Register, now), None);
-        assert_eq!(unlock.take("a", Ceremony::Login, now), None);
-
+        let issued = unlock.issue_register("a", now);
+        assert_eq!(unlock.take_register("b", now), None);
+        assert_eq!(unlock.take_register("a", now), Some(issued));
+        assert_eq!(unlock.take_register("a", now), None);
         // A new one replaces the old one.
-        let first = unlock.issue("a", Ceremony::Register, now);
-        let second = unlock.issue("a", Ceremony::Register, now);
+        let first = unlock.issue_register("a", now);
+        let second = unlock.issue_register("a", now);
         assert_ne!(first, second);
-        assert_eq!(unlock.take("a", Ceremony::Register, now), Some(second));
+        assert_eq!(unlock.take_register("a", now), Some(second));
+        // Expired.
+        unlock.issue_register("a", now);
+        assert_eq!(unlock.take_register("a", now + CHALLENGE_LIFETIME), None);
     }
 
     #[test]
-    fn challenges_expire_after_two_minutes() {
+    fn login_challenges_are_single_use_bounded_and_expire() {
         let now = Instant::now();
         let mut unlock = Unlock::default();
-        let issued = unlock.issue("a", Ceremony::Register, now);
+        let first = unlock.issue_login(now);
+        let second = unlock.issue_login(now);
+        assert!(unlock.take_login(&second, now));
+        assert!(!unlock.take_login(&second, now), "reused");
+        assert!(!unlock.take_login(&[0; 32], now), "never issued");
+        assert!(!unlock.take_login(&first[..31], now));
         let almost = now + CHALLENGE_LIFETIME - Duration::from_millis(1);
-        assert_eq!(unlock.take("a", Ceremony::Register, almost), Some(issued));
-        unlock.issue("a", Ceremony::Register, now);
-        assert_eq!(
-            unlock.take("a", Ceremony::Register, now + CHALLENGE_LIFETIME),
-            None
-        );
+        assert!(unlock.take_login(&first, almost));
+
+        let expired = unlock.issue_login(now);
+        assert!(!unlock.take_login(&expired, now + CHALLENGE_LIFETIME));
+        // A registration challenge is no login challenge.
+        let register = unlock.issue_register("a", now);
+        assert!(!unlock.take_login(&register, now));
+
+        let oldest = unlock.issue_login(now);
+        for _ in 0..MAX_LOGIN_CHALLENGES {
+            unlock.issue_login(now);
+        }
+        assert_eq!(unlock.login.len(), MAX_LOGIN_CHALLENGES);
+        assert!(!unlock.take_login(&oldest, now), "evicted");
     }
 
     #[test]
@@ -223,17 +252,13 @@ mod tests {
         let now = Instant::now();
         let mut unlock = Unlock::default();
         let session = unlock.open("a", now);
-        assert!(
-            !unlock.touch(&session, "b", now),
-            "another device's session"
-        );
-        assert!(!unlock.touch("not a session", "a", now));
+        assert_eq!(unlock.touch("not a session", now), None);
         let later = now + SESSION_IDLE - Duration::from_secs(1);
-        assert!(unlock.touch(&session, "a", later));
+        assert_eq!(unlock.touch(&session, later).as_deref(), Some("a"));
         // Activity moved the deadline.
         let later = later + SESSION_IDLE - Duration::from_secs(1);
-        assert!(unlock.touch(&session, "a", later));
-        assert!(!unlock.touch(&session, "a", later + SESSION_IDLE));
+        assert!(unlock.touch(&session, later).is_some());
+        assert_eq!(unlock.touch(&session, later + SESSION_IDLE), None);
         assert_eq!(unlock.session_count(), 0, "expired sessions are purged");
     }
 
@@ -242,20 +267,21 @@ mod tests {
         let now = Instant::now();
         let mut unlock = Unlock::default();
         let session = unlock.open("a", now);
-        assert!(unlock.attach(&session, "a", now));
-        assert!(unlock.attach(&session, "a", now));
+        assert!(unlock.attach(&session, now).is_some());
+        assert!(unlock.attach(&session, now).is_some());
         let hours = now + Duration::from_secs(5 * 60 * 60);
-        assert!(unlock.touch(&session, "a", hours));
+        assert!(unlock.touch(&session, hours).is_some());
         unlock.detach(&session, hours);
         let later = hours + SESSION_IDLE * 2;
         assert!(
-            unlock.touch(&session, "a", later),
+            unlock.touch(&session, later).is_some(),
             "one socket is still open"
         );
         unlock.detach(&session, later);
         // Idle time counts from the last socket closing.
-        assert!(unlock.touch(&session, "a", later + SESSION_IDLE - Duration::from_secs(1)));
-        assert!(!unlock.touch(&session, "a", later + SESSION_IDLE * 2));
+        let almost = later + SESSION_IDLE - Duration::from_secs(1);
+        assert!(unlock.touch(&session, almost).is_some());
+        assert!(unlock.touch(&session, almost + SESSION_IDLE).is_none());
     }
 
     #[test]
@@ -264,26 +290,26 @@ mod tests {
         let mut unlock = Unlock::default();
         let a = unlock.open("a", now);
         let b = unlock.open("b", now);
-        unlock.issue("a", Ceremony::Login, now);
+        unlock.issue_register("a", now);
         unlock.forget("a");
-        assert!(!unlock.touch(&a, "a", now));
-        assert!(unlock.touch(&b, "b", now));
-        assert_eq!(unlock.take("a", Ceremony::Login, now), None);
+        assert_eq!(unlock.touch(&a, now), None);
+        assert!(unlock.touch(&b, now).is_some());
+        assert_eq!(unlock.take_register("a", now), None);
     }
 
     #[test]
-    fn failures_are_limited_per_device() {
+    fn failures_are_limited() {
         let now = Instant::now();
         let mut unlock = Unlock::default();
         for _ in 0..MAX_FAILURES - 1 {
-            unlock.fail("a", now);
+            unlock.fail(LOGIN, now);
         }
+        assert!(!unlock.limited(LOGIN, now));
+        unlock.fail(LOGIN, now + Duration::from_secs(60));
+        assert!(unlock.limited(LOGIN, now + Duration::from_secs(60)));
         assert!(!unlock.limited("a", now));
-        unlock.fail("a", now + Duration::from_secs(60));
-        assert!(unlock.limited("a", now + Duration::from_secs(60)));
-        assert!(!unlock.limited("b", now));
         // The oldest failures leave the window.
-        assert!(unlock.limited("a", now + FAILURE_WINDOW - Duration::from_secs(1)));
-        assert!(!unlock.limited("a", now + FAILURE_WINDOW));
+        assert!(unlock.limited(LOGIN, now + FAILURE_WINDOW - Duration::from_secs(1)));
+        assert!(!unlock.limited(LOGIN, now + FAILURE_WINDOW));
     }
 }

@@ -118,6 +118,17 @@ fn check_client(
     Ok(())
 }
 
+/// The challenge a login response claims to answer, to look up which
+/// outstanding challenge to verify it against. Nothing is checked here.
+pub fn client_challenge(client_data_json: &[u8]) -> Option<Vec<u8>> {
+    #[derive(Deserialize)]
+    struct Claimed {
+        challenge: String,
+    }
+    let claimed: Claimed = serde_json::from_slice(client_data_json).ok()?;
+    Base64UrlUnpadded::decode_vec(&claimed.challenge).ok()
+}
+
 struct AuthData<'a> {
     rp_id_hash: &'a [u8],
     flags: u8,
