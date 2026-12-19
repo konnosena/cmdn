@@ -12,6 +12,7 @@ export class Connection {
     this.delay = 500;
     this.timer = 0;
     this.pingTimer = 0;
+    this.authTimer = 0;
     this.lastMessage = 0;
     this.wake = () => {
       if (document.visibilityState !== 'visible' || this.closed) return;
@@ -31,6 +32,7 @@ export class Connection {
 
   connect() {
     clearTimeout(this.timer);
+    this.timer = 0;
     if (this.closed) return;
     const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/ws`;
     const socket = new WebSocket(url);
@@ -42,6 +44,9 @@ export class Connection {
     socket.onopen = () => {
       this.lastMessage = Date.now();
       socket.send(JSON.stringify({ type: 'auth', token: this.token }));
+      // A server that rejects the token without closing must not leave us waiting forever.
+      clearTimeout(this.authTimer);
+      this.authTimer = setTimeout(() => { if (socket === this.socket && !this.authed) socket.close(); }, 8000);
     };
     socket.onmessage = event => {
       if (socket !== this.socket) return;
@@ -56,6 +61,7 @@ export class Connection {
         if (message.type === 'error') { errorText = message.message || ''; return; }
         if (message.type !== 'state') return;
         this.authed = true;
+        clearTimeout(this.authTimer);
         this.delay = 500;
         this.onStatus('online');
         this.startPing();
@@ -71,7 +77,13 @@ export class Connection {
       this.onStatus('offline', errorText);
       if (wasAuthed) this.schedule();
       // A close before the first state can be a bad token or just the network. Only a 401 means the former.
-      else void this.checkToken().then(valid => (valid ? this.schedule() : this.onAuthFailed()));
+      else {
+        void this.checkToken().then(valid => {
+          if (this.closed || this.socket !== socket) return; // reconnected meanwhile
+          if (valid) this.schedule();
+          else this.onAuthFailed();
+        });
+      }
     };
   }
 
@@ -86,7 +98,10 @@ export class Connection {
 
   schedule() {
     clearTimeout(this.timer);
-    this.timer = setTimeout(() => this.connect(), this.delay);
+    this.timer = setTimeout(() => {
+      this.timer = 0;
+      this.connect();
+    }, this.delay);
     this.delay = Math.min(this.delay * 2, 15000);
   }
 
@@ -118,6 +133,7 @@ export class Connection {
     this.closed = true;
     clearTimeout(this.timer);
     clearInterval(this.pingTimer);
+    clearTimeout(this.authTimer);
     document.removeEventListener('visibilitychange', this.wake);
     window.removeEventListener('online', this.wake);
     window.removeEventListener('pageshow', this.wake);

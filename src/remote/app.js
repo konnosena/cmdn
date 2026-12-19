@@ -262,8 +262,15 @@ function syncAttach() {
   if (!app.paneId || app.attachedPane === app.paneId || app.status !== 'online') return;
   const entry = findPane(app.paneId);
   if (!entry?.pane.running) return;
-  if (send({ type: 'attach', pane: app.paneId })) app.attachedPane = app.paneId;
+  if (!send({ type: 'attach', pane: app.paneId })) return;
+  app.attachedPane = app.paneId;
+  // The server may refuse (pane not registered yet after start): let a later state retry.
+  clearTimeout(attachTimer);
+  attachTimer = setTimeout(() => {
+    if (app.attachedPane && app.receivingPane !== app.attachedPane) app.attachedPane = null;
+  }, 3000);
 }
+let attachTimer = 0;
 
 function sendNaturalSize() {
   if (!app.natural || !app.attachedPane) return;
