@@ -420,6 +420,8 @@ async fn handle(
 }
 
 async fn session(remote: Arc<Remote>, mut socket: WebSocket) {
+    // Subscribe first so that a revocation during authentication is not missed.
+    let mut broadcasts = remote.broadcast.subscribe();
     let Some(device) = first_frame(&remote, &mut socket).await else {
         let _ = socket
             .send(text(
@@ -429,7 +431,6 @@ async fn session(remote: Arc<Remote>, mut socket: WebSocket) {
         let _ = socket.send(close(CLOSE_UNAUTHORIZED, "unauthorized")).await;
         return;
     };
-    let mut broadcasts = remote.broadcast.subscribe();
     let mut attachment: Option<Attachment> = None;
     if socket
         .send(Message::Text(remote.state_message().as_ref().into()))
@@ -452,6 +453,9 @@ async fn session(remote: Arc<Remote>, mut socket: WebSocket) {
                     socket.send(Message::Text(state.as_ref().into())).await
                 }
                 Ok(Broadcast::Revoked(id)) if id == device => {
+                    let _ = socket
+                        .send(text(json!({ "type": "error", "message": "このスマホの登録は削除されました。" })))
+                        .await;
                     let _ = socket.send(close(CLOSE_UNAUTHORIZED, "revoked")).await;
                     break;
                 }

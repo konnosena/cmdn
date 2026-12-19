@@ -11,8 +11,13 @@ fn main() {
 /// Lists the phone web app's files for `include_bytes!`. The folder is built by
 /// scripts/build.mjs; without it, cmdn still builds and serves a placeholder.
 fn embed_remote_app() {
-    let root = Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap()).join("../dist/remote");
-    println!("cargo:rerun-if-changed={}", root.display());
+    let dist = Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap()).join("../dist");
+    let root = dist.join("remote");
+    // A missing path would rerun this script on every build, so watch the
+    // nearest folder that exists.
+    if let Some(watched) = [&root, &dist].into_iter().find(|path| path.is_dir()) {
+        println!("cargo:rerun-if-changed={}", watched.display());
+    }
     let mut files = Vec::new();
     collect(&root, &root, &mut files);
     files.sort();

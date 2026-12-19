@@ -161,7 +161,7 @@ impl Remote {
                 error: None,
                 tailscale: TailscaleState::Stopped,
                 pairing: None,
-                published: Value::Null,
+                published: json!({ "activeWorkspace": null, "workspaces": [] }),
                 last_push: HashMap::new(),
             }),
             broadcast: broadcast::channel(64).0,

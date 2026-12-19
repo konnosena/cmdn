@@ -75,7 +75,9 @@ fn serves_through_tailscale() {
     use std::{env, path::Path, sync::mpsc, time::Duration};
     use tauri::ipc::{Channel, InvokeResponseBody};
 
-    let folder = PathBuf::from(env::var_os("CMDN_REMOTE_E2E").unwrap());
+    let Some(folder) = env::var_os("CMDN_REMOTE_E2E").map(PathBuf::from) else {
+        return;
+    };
     let profile = tempfile::tempdir().unwrap();
     let terminals = Terminals::default();
     let events = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -152,7 +154,36 @@ fn serves_through_tailscale() {
         remote.revoke(&device.id).unwrap();
     }
     wait("done");
-    let status = tauri::async_runtime::block_on(remote.set_enabled(false)).unwrap();
+    let toggle = |enabled| tauri::async_runtime::block_on(remote.set_enabled(enabled)).unwrap();
+    assert!(!toggle(false).running);
+    // Turning it on again binds the port and starts `tailscale serve` again.
+    let status = toggle(true);
+    assert!(status.running, "{status:?}");
+
+    // `tailscale serve` ending on its own is reported.
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let mut system = System::new().unwrap();
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    let parent = Pid::from_u32(std::process::id());
+    let killed = system
+        .processes()
+        .values()
+        .filter(|process| {
+            process.parent() == Some(parent) && process.name().eq_ignore_ascii_case("tailscale.exe")
+        })
+        .filter(|process| process.kill())
+        .count();
+    assert_eq!(killed, 1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while remote.status().running && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(100));
+    }
+    let status = remote.status();
+    assert!(
+        !status.running && status.enabled && status.error.is_some(),
+        "{status:?}"
+    );
+    let status = toggle(false);
     assert!(!status.running);
     fs::write(
         folder.join("events.json"),
