@@ -38,6 +38,27 @@ const CONFIG_FILE: &str = "remote.json";
 const PUSH_IDLE: Duration = Duration::from_secs(60);
 const PUSH_INTERVAL: Duration = Duration::from_secs(10);
 const SEEN_INTERVAL: u64 = 60_000;
+const RETRY_FIRST: Duration = Duration::from_secs(5);
+const RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How long to wait before starting again after attempt number `attempt`
+/// failed, or `None` when starting again is not wanted.
+fn retry_delay(
+    enabled: bool,
+    running: bool,
+    closing: bool,
+    tailscale: TailscaleState,
+    attempt: u32,
+) -> Option<Duration> {
+    if !enabled || running || closing || tailscale == TailscaleState::Missing {
+        return None;
+    }
+    Some(if attempt == 0 {
+        RETRY_FIRST
+    } else {
+        RETRY_INTERVAL
+    })
+}
 
 pub type Emit = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
@@ -126,6 +147,30 @@ struct Inner {
     pairing: Option<Pairing>,
     published: Value,
     last_push: HashMap<String, Instant>,
+    /// A retry loop is alive.
+    retrying: bool,
+    /// cmdn is exiting, so nothing starts again.
+    closing: bool,
+    /// Output of a `tailscale serve` that ended before its start finished.
+    exited: Option<(u64, String)>,
+}
+
+impl Inner {
+    fn retry_delay(&self, attempt: u32) -> Option<Duration> {
+        retry_delay(
+            self.config.enabled,
+            self.running.is_some(),
+            self.closing,
+            self.tailscale,
+            attempt,
+        )
+    }
+}
+
+fn serve_ended(output: &str) -> String {
+    format!("tailscale serve が終了しました。\n{output}")
+        .trim()
+        .to_string()
 }
 
 pub struct Remote {
@@ -163,6 +208,9 @@ impl Remote {
                 pairing: None,
                 published: json!({ "activeWorkspace": null, "workspaces": [] }),
                 last_push: HashMap::new(),
+                retrying: false,
+                closing: false,
+                exited: None,
             }),
             broadcast: broadcast::channel(64).0,
             lifecycle: tokio::sync::Mutex::new(()),
@@ -254,27 +302,82 @@ impl Remote {
         Ok(self.status())
     }
 
+    /// Records why the feature is not running, and reports it if that changed.
     fn fail(&self, state: TailscaleState, message: String) {
-        {
+        let changed = {
             let mut inner = self.lock();
+            let changed = inner.tailscale != state || inner.error.as_ref() != Some(&message);
             inner.tailscale = state;
             inner.error = Some(message);
+            changed
+        };
+        if changed {
+            self.notify_status();
         }
-        self.notify_status();
     }
 
-    /// Starts the server and `tailscale serve`. The caller holds `lifecycle`.
+    /// Starts a loop that tries to start again until the feature runs or is
+    /// turned off, unless one is already alive. Returns whether it started one.
+    fn ensure_retry(self: &Arc<Self>) -> bool {
+        let first = {
+            let mut inner = self.lock();
+            if inner.retrying {
+                return false;
+            }
+            let Some(delay) = inner.retry_delay(0) else {
+                return false;
+            };
+            inner.retrying = true;
+            delay
+        };
+        let remote = Arc::downgrade(self);
+        // Callers include the plain thread that waits for `tailscale serve`.
+        tauri::async_runtime::spawn(async move {
+            let mut delay = first;
+            let mut attempt = 0;
+            loop {
+                tokio::time::sleep(delay).await;
+                attempt += 1;
+                let Some(remote) = remote.upgrade() else {
+                    return;
+                };
+                let _lifecycle = remote.lifecycle.lock().await;
+                remote.start().await;
+                // Deciding and clearing together means a `serve_exited` in
+                // between either sees this loop alive or starts a new one.
+                let mut inner = remote.lock();
+                match inner.retry_delay(attempt) {
+                    Some(next) => delay = next,
+                    None => {
+                        inner.retrying = false;
+                        return;
+                    }
+                }
+            }
+        });
+        true
+    }
+
+    /// Starts the server and `tailscale serve`, and keeps retrying if that
+    /// fails. The caller holds `lifecycle`.
     async fn start(self: &Arc<Self>) {
+        if let Err((state, message)) = self.launch().await {
+            self.fail(state, message);
+            self.ensure_retry();
+        }
+    }
+
+    async fn launch(self: &Arc<Self>) -> Result<(), (TailscaleState, String)> {
         {
             let inner = self.lock();
-            if !inner.config.enabled || inner.running.is_some() {
-                return;
+            if !inner.config.enabled || inner.running.is_some() || inner.closing {
+                return Ok(());
             }
         }
         let (cli, node) = match tokio::task::spawn_blocking(tailscale::probe).await {
             Ok(Ok(found)) => found,
-            Ok(Err(problem)) => return self.fail(problem.state, problem.message),
-            Err(error) => return self.fail(TailscaleState::Stopped, error.to_string()),
+            Ok(Err(problem)) => return Err((problem.state, problem.message)),
+            Err(error) => return Err((TailscaleState::Stopped, error.to_string())),
         };
         let listener = match tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, PORT)).await {
             Ok(listener) => listener,
@@ -284,12 +387,13 @@ impl Remote {
                 } else {
                     format!("ポート {PORT} で待ち受けできませんでした。\n{error}")
                 };
-                return self.fail(TailscaleState::Running, message);
+                return Err((TailscaleState::Running, message));
             }
         };
         let generation = {
             let mut inner = self.lock();
             inner.generation += 1;
+            inner.exited = None;
             inner.generation
         };
         let shutdown = Arc::new(Notify::new());
@@ -316,21 +420,40 @@ impl Remote {
             Ok(serve) => serve,
             Err(message) => {
                 shutdown.notify_one();
-                return self.fail(TailscaleState::Running, message);
+                return Err((TailscaleState::Running, message));
             }
         };
-        {
+        let abandoned = {
             let mut inner = self.lock();
-            inner.tailscale = TailscaleState::Running;
-            inner.error = None;
-            inner.running = Some(Running {
-                generation,
-                node,
-                shutdown,
-                serve,
-            });
+            let ended = inner
+                .exited
+                .take_if(|(exited, _)| *exited == generation)
+                .map(|(_, output)| serve_ended(&output));
+            if inner.closing || ended.is_some() {
+                Some(ended)
+            } else {
+                inner.tailscale = TailscaleState::Running;
+                inner.error = None;
+                inner.running = Some(Running {
+                    generation,
+                    node,
+                    shutdown: shutdown.clone(),
+                    serve,
+                });
+                None
+            }
+        };
+        match abandoned {
+            None => {
+                self.notify_status();
+                Ok(())
+            }
+            Some(ended) => {
+                // `serve` was not moved into `running`; dropping it stops it.
+                shutdown.notify_one();
+                ended.map_or(Ok(()), |message| Err((TailscaleState::Running, message)))
+            }
         }
-        self.notify_status();
     }
 
     fn halt(&self, running: Running) {
@@ -350,12 +473,13 @@ impl Remote {
         }
     }
 
-    /// Stops serving when cmdn exits.
+    /// Stops serving when cmdn exits. A start in progress gives up on its own.
     pub fn shutdown(&self) {
+        self.lock().closing = true;
         self.stop();
     }
 
-    fn serve_exited(&self, generation: u64, output: String) {
+    fn serve_exited(self: &Arc<Self>, generation: u64, output: String) {
         let running = {
             let mut inner = self.lock();
             if inner
@@ -363,20 +487,21 @@ impl Remote {
                 .as_ref()
                 .is_none_or(|running| running.generation != generation)
             {
+                // Its start may still be finishing; `launch` checks this.
+                if inner.running.is_none() && inner.generation == generation {
+                    inner.exited = Some((generation, output));
+                }
                 return;
             }
             inner.pairing = None;
-            inner.error = Some(
-                format!("tailscale serve が終了しました。\n{output}")
-                    .trim()
-                    .to_string(),
-            );
+            inner.error = Some(serve_ended(&output));
             inner.running.take()
         };
         if let Some(running) = running {
             self.halt(running);
         }
         self.notify_status();
+        self.ensure_retry();
     }
 
     pub fn pairing_code(&self) -> Result<PairingCode, String> {

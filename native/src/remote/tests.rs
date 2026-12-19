@@ -66,6 +66,74 @@ fn feature_is_off_until_enabled() {
     assert!(!profile.path().join(CONFIG_FILE).exists());
 }
 
+#[test]
+fn retries_until_running_or_turned_off() {
+    use TailscaleState::*;
+    let delay = retry_delay;
+    assert_eq!(delay(true, false, false, Stopped, 0), Some(RETRY_FIRST));
+    assert_eq!(delay(true, false, false, Nohttps, 1), Some(RETRY_INTERVAL));
+    assert_eq!(delay(true, false, false, Running, 7), Some(RETRY_INTERVAL));
+    assert_eq!(delay(false, false, false, Stopped, 0), None);
+    assert_eq!(delay(true, true, false, Running, 0), None);
+    assert_eq!(delay(true, false, true, Stopped, 0), None);
+    // Installing Tailscale needs the user, who can then turn it on again.
+    assert_eq!(delay(true, false, false, Missing, 0), None);
+}
+
+fn counting_remote() -> (tempfile::TempDir, Arc<Remote>, Arc<Mutex<usize>>) {
+    let profile = tempfile::tempdir().unwrap();
+    let count = Arc::new(Mutex::new(0));
+    let counter = count.clone();
+    let remote = Remote::new(
+        profile.path().into(),
+        Terminals::default(),
+        Arc::new(move |name, _| {
+            if name == "remote-status" {
+                *counter.lock().unwrap() += 1;
+            }
+        }),
+    );
+    (profile, remote, count)
+}
+
+#[test]
+fn repeated_failures_are_reported_once() {
+    let (_profile, remote, count) = counting_remote();
+    let stopped = || "Tailscale に接続していません。".to_string();
+    remote.fail(TailscaleState::Stopped, stopped());
+    remote.fail(TailscaleState::Stopped, stopped());
+    assert_eq!(*count.lock().unwrap(), 1);
+    remote.fail(TailscaleState::Nohttps, stopped());
+    remote.fail(TailscaleState::Nohttps, "HTTPS".into());
+    assert_eq!(*count.lock().unwrap(), 3);
+}
+
+#[test]
+fn only_one_retry_loop_runs() {
+    let (_profile, remote, _count) = counting_remote();
+    remote.lock().config.enabled = true;
+    remote.lock().tailscale = TailscaleState::Missing;
+    assert!(!remote.ensure_retry());
+    remote.lock().tailscale = TailscaleState::Stopped;
+    assert!(remote.ensure_retry());
+    assert!(!remote.ensure_retry());
+    assert!(remote.lock().retrying);
+    // The loop holds only a weak reference, so dropping `remote` ends it
+    // before it tries Tailscale.
+    remote.lock().config.enabled = false;
+}
+
+#[test]
+fn nothing_starts_after_shutdown() {
+    let (_profile, remote, _count) = counting_remote();
+    remote.lock().config.enabled = true;
+    remote.shutdown();
+    tauri::async_runtime::block_on(remote.start());
+    let status = remote.status();
+    assert!(!status.running && status.error.is_none(), "{status:?}");
+    assert!(!remote.ensure_retry());
+}
+
 /// Publishes a cmd terminal through `tailscale serve` for an outside client to
 /// drive. Set CMDN_REMOTE_E2E to a folder: the test writes `info.json` there,
 /// revokes every device when `revoke` appears, and stops when `done` appears.
@@ -174,15 +242,31 @@ fn serves_through_tailscale() {
         .filter(|process| process.kill())
         .count();
     assert_eq!(killed, 1);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while remote.status().running && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(100));
-    }
-    let status = remote.status();
+    let wait_running = |running: bool, seconds| {
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        while remote.status().running != running && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(100));
+        }
+        remote.status()
+    };
+    let status = wait_running(false, 10);
     assert!(
         !status.running && status.enabled && status.error.is_some(),
         "{status:?}"
     );
+    // It comes back on its own.
+    let status = wait_running(true, 30);
+    assert!(status.running && status.error.is_none(), "{status:?}");
+
+    // A failed start is retried too.
+    assert!(!toggle(false).running);
+    let busy = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, PORT)).unwrap();
+    let status = toggle(true);
+    assert!(!status.running && status.error.is_some(), "{status:?}");
+    drop(busy);
+    let status = wait_running(true, 30);
+    assert!(status.running && status.error.is_none(), "{status:?}");
+
     let status = toggle(false);
     assert!(!status.running);
     fs::write(
