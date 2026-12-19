@@ -38,3 +38,6 @@ custom-protocol = ["tauri/custom-protocol"]
 opt-level = "s"
 lto = "thin"
 strip = true
+
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }

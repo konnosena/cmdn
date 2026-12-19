@@ -8,6 +8,7 @@ use base64ct::{Base64UrlUnpadded, Encoding};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
+use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocalTime};
 
 use super::{
     Device, Remote, StoredPasskey, now_ms,
@@ -178,9 +179,16 @@ fn verify_login(
 
 /// "cmdn (<first label of the PC's host name>)", so that passkeys of
 /// several PCs can be told apart.
-fn credential_name(party: &Party) -> String {
+fn credential_name(party: &Party, device: &str, date: &str) -> String {
     let host = party.id.split('.').next().unwrap_or(party.id);
-    format!("cmdn ({host})")
+    format!("cmdn ({host}) - {device} {date}")
+}
+
+/// Today's local date as YYYY/MM/DD.
+fn today() -> String {
+    let mut time: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { GetLocalTime(&mut time) };
+    format!("{:04}/{:02}/{:02}", time.wYear, time.wMonth, time.wDay)
 }
 
 impl Remote {
@@ -190,11 +198,15 @@ impl Remote {
         party: &Party,
     ) -> Result<Value, PasskeyError> {
         let mut inner = self.lock();
-        if !inner.pending.iter().any(|pending| pending.id == device) {
-            return Err(PasskeyError::Ticket);
-        }
+        let pending = inner
+            .pending
+            .iter()
+            .find(|pending| pending.id == device)
+            .ok_or(PasskeyError::Ticket)?;
+        // Distinct per registration, so a phone registered again does not
+        // show two identical entries in the passkey picker.
+        let name = credential_name(party, &pending.name, &today());
         let challenge = inner.unlock.issue_register(device, Instant::now());
-        let name = credential_name(party);
         Ok(json!({ "publicKey": {
             "challenge": encode(&challenge),
             "rp": { "id": party.id, "name": "cmdn" },

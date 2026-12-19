@@ -409,7 +409,13 @@ fn ticket_registers_a_passkey_once() {
         "required"
     );
     assert_eq!(key["user"]["id"], b64(paired.id.as_bytes()));
-    assert_eq!(key["user"]["name"], "cmdn (pc)");
+    let name = key["user"]["name"].as_str().unwrap();
+    let date = name.strip_prefix("cmdn (pc) - <Pixel> & 9 ").unwrap();
+    assert!(
+        date.len() == 10 && date.as_bytes()[4] == b'/' && date.as_bytes()[7] == b'/',
+        "{name}"
+    );
+    assert_eq!(key["user"]["displayName"], name);
     let authenticator = Authenticator::new();
     let request = registration(&authenticator, &options);
     let unlocked = remote
@@ -584,6 +590,44 @@ fn failed_logins_are_rate_limited_globally() {
 }
 
 #[test]
+fn polling_options_locks_no_one_out() {
+    let paired = paired();
+    let remote = &paired.remote;
+    // The create screen refreshes its options; only the newest counts.
+    for _ in 0..20 {
+        remote.register_options(&paired.id, &PARTY).unwrap();
+    }
+    let mut authenticator = Authenticator::new();
+    let session = register(&paired, &authenticator).session;
+    let seen = remote.lock().config.devices[0].last_seen;
+    remote.lock().config.devices[0].last_seen = seen - 5 * DAY;
+    // The lock screen refreshes too, far beyond the outstanding cap.
+    let early = remote.login_options(&PARTY);
+    for _ in 0..100 {
+        remote.login_options(&PARTY);
+    }
+    assert_eq!(remote.lock().config.devices[0].last_seen, seen - 5 * DAY);
+    assert_eq!(
+        remote.login(
+            &PARTY,
+            &assertion(&mut authenticator, &early, Some(&paired.id))
+        ),
+        Err(PasskeyError::Challenge),
+        "evicted"
+    );
+    let options = remote.login_options(&PARTY);
+    assert!(
+        remote
+            .login(
+                &PARTY,
+                &assertion(&mut authenticator, &options, Some(&paired.id))
+            )
+            .is_ok()
+    );
+    assert!(remote.unlocked(Some(&session)).is_some());
+}
+
+#[test]
 fn open_sockets_are_reported() {
     let paired = paired();
     let remote = &paired.remote;
@@ -609,8 +653,9 @@ fn open_sockets_are_reported() {
 }
 
 /// Publishes a cmd terminal through `tailscale serve` for an outside client to
-/// drive. Set CMDN_REMOTE_E2E to a folder: the test writes `info.json` there,
-/// revokes every device when `revoke` appears, and stops when `done` appears.
+/// drive (pair, register a passkey, log in, use the WebSocket). Set
+/// CMDN_REMOTE_E2E to a folder: the test writes `info.json` there, checks the
+/// device and revokes it when `revoke` appears, and stops when `done` appears.
 #[test]
 #[ignore = "publishes through tailscale serve; run by hand"]
 fn serves_through_tailscale() {
@@ -692,7 +737,15 @@ fn serves_through_tailscale() {
         }
     };
     wait("revoke");
-    for device in remote.status().devices {
+    // The driver registered a passkey, subscribed to push and keeps a
+    // WebSocket open.
+    let devices = remote.status().devices;
+    assert_eq!(devices.len(), 1, "{devices:?}");
+    assert!(
+        devices[0].passkey && devices[0].push && devices[0].connected,
+        "{devices:?}"
+    );
+    for device in devices {
         remote.revoke(&device.id).unwrap();
     }
     wait("done");
