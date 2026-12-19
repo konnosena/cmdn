@@ -163,6 +163,7 @@ window.cmdn = {
   remoteStatus: () => call('remote_status'),
   setRemoteEnabled: enabled => call('remote_set_enabled', { enabled }),
   remotePairingCode: () => call('remote_pairing_code'),
+  setRemoteExpiry: days => call('remote_set_expiry', { days }),
   revokeRemoteDevice: id => call('remote_revoke_device', { id }),
   publishRemote: state => send('remote_publish', { state }),
   saveWorkspaces: snapshot => send('save_workspaces', { snapshot, revision: ++revision }),

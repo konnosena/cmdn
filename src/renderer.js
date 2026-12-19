@@ -118,6 +118,21 @@ function renderPairingCountdown() {
   get('remote-expiry').textContent = `残り ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
 }
 
+function formatRemoteDate(value) {
+  const time = remoteTime(value);
+  if (time === undefined) return '';
+  const date = new Date(time);
+  return `${date.getFullYear()}/${String(date.getMonth() + 1).padStart(2, '0')}/${String(date.getDate()).padStart(2, '0')}`;
+}
+
+function renderRemoteIndicator() {
+  const names = remoteDevices().filter(device => device.connected === true).map(device => device.name || '名前のない端末');
+  const indicator = get('remote-indicator');
+  indicator.hidden = !names.length;
+  indicator.title = names.join('、');
+  if (names.length && !indicator.querySelector('svg')) indicator.prepend(icon('phone'));
+}
+
 function deviceRow(device) {
   const row = document.createElement('li');
   row.className = 'remote-device';
@@ -127,11 +142,22 @@ function deviceRow(device) {
   name.className = 'remote-device-name truncate';
   name.textContent = device.name || '名前のない端末';
   const meta = document.createElement('span');
-  meta.className = 'remote-device-meta truncate';
+  meta.className = 'remote-device-meta';
   const lastSeen = formatRemoteTime(device.lastSeen);
   const created = formatRemoteTime(device.created);
-  meta.textContent = [lastSeen ? `最終接続 ${lastSeen}` : created ? `登録 ${created}` : '', device.push ? '通知オン' : '']
-    .filter(Boolean).join('　·　');
+  const expires = formatRemoteDate(device.expiresAt);
+  const parts = [];
+  if (device.connected === true) parts.push(['接続中', 'remote-device-state']);
+  if (device.passkey === false) parts.push(['パスキー未登録', 'remote-device-warn']);
+  parts.push([lastSeen ? `最終接続 ${lastSeen}` : created ? `登録 ${created}` : '']);
+  if (device.push) parts.push(['通知オン']);
+  if (expires) parts.push([`期限 ${expires}`]);
+  meta.append(...parts.filter(([text]) => text).flatMap(([text, className], index) => {
+    const part = document.createElement('span');
+    part.textContent = text;
+    if (className) part.className = className;
+    return index ? ['　·　', part] : [part];
+  }));
   details.append(name, meta);
   const remove = document.createElement('button');
   remove.className = 'toolbar-button';
@@ -145,6 +171,7 @@ function deviceRow(device) {
 }
 
 function renderRemote() {
+  renderRemoteIndicator();
   if (!remoteDialog.open) return;
   const status = remoteStatus || {};
   const devices = remoteDevices();
@@ -172,6 +199,10 @@ function renderRemote() {
   get('remote-code').textContent = pairing?.code ?? '';
   renderPairingCountdown();
 
+  get('remote-expiry-row').hidden = !status.running;
+  const days = status.expiryDays === undefined ? 30 : status.expiryDays;
+  get('remote-expiry-days').value = days === null ? 'none' : String(days);
+  get('remote-expiry-days').disabled = remoteBusy;
   get('remote-devices-section').hidden = !devices.length;
   get('remote-devices').replaceChildren(...devices.map(deviceRow));
 }
@@ -1191,6 +1222,13 @@ api.onRemoteStatus(status => {
   schedulePublish();
   renderRemote();
 });
+api.remoteStatus().then(status => {
+  if (status && typeof status === 'object' && !remoteStatus) {
+    remoteStatus = status;
+    renderRemote();
+  }
+}, () => {});
+get('remote-indicator').addEventListener('click', openRemoteSettings);
 
 get('address-form').addEventListener('submit', event => {
   event.preventDefault();
@@ -1213,6 +1251,10 @@ remoteSwitch.addEventListener('change', () => {
   remoteSwitchTarget = enabled;
   if (!enabled) clearPairing();
   void remoteAction(() => api.setRemoteEnabled(enabled)).then(schedulePublish);
+});
+get('remote-expiry-days').addEventListener('change', event => {
+  const value = event.target.value;
+  void remoteAction(() => api.setRemoteExpiry(value === 'none' ? null : Number(value)));
 });
 get('remote-pair').addEventListener('click', () => void showPairingCode());
 get('remote-copy-url').addEventListener('click', () => {
