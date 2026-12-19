@@ -14,6 +14,7 @@ const optionsMaxAge = 90 * 1000;
 const versionPollMs = 60 * 1000;
 // The web app version this page was built as, and the one it last reloaded into on its own.
 const webVersion = document.querySelector('meta[name="cmdn-web-version"]')?.content || '';
+const packageVersion = document.querySelector('meta[name="cmdn-package-version"]')?.content || '';
 const reloadedKey = 'cmdn-remote-reloaded';
 // The screen to come back to after a reload into a newer web app.
 const resumeKey = 'cmdn-remote-resume';
@@ -806,6 +807,7 @@ function renderList() {
   if (!app.state) groups.push(el('p', { class: 'empty' }, '接続しています…'));
   else if (!workspaces.length) groups.push(el('p', { class: 'empty' }, 'PCのcmdnで開いているフォルダーはありません'));
   groups.push(button({ class: 'text-button forget', onclick: () => lock() }, 'ロックする'));
+  groups.push(el('p', { class: 'version-line' }, [`cmdn ${packageVersion}`.trim(), webVersion].filter(Boolean).join(' · ')));
   listScreen.body.replaceChildren(...groups);
 }
 

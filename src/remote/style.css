@@ -127,6 +127,7 @@ h1, h2 { margin: 0; }
 .empty { padding: 24px 16px; color: var(--secondary); text-align: center; }
 .text-button { color: var(--secondary); font-size: 13px; text-decoration: underline; text-underline-offset: 3px; }
 .forget { display: block; margin: 28px auto 0; padding: 10px; }
+.version-line { margin: 4px 0 0; padding: 0 12px calc(16px + var(--safe-bottom)); text-align: center; color: var(--secondary); font-size: 12px; user-select: text; -webkit-user-select: text; }
 
 .activity { display: inline-flex; flex: none; align-items: center; gap: 5px; color: var(--secondary); font-size: 12px; }
 .activity[data-activity=blocked] { color: #ffcc75; }

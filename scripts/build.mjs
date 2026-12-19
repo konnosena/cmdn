@@ -43,11 +43,15 @@ async function buildRemote() {
   const font = './fonts/symbols.woff2';
   const css = await readFile(`${out}/style.css`, 'utf8');
   await writeFile(`${out}/style.css`, css.replace(font, `${font}?v=${await version('fonts/symbols.woff2')}`));
+  // The package version is filled into the template before it is hashed, so a release bump changes the web version too.
+  const { version: packageVersion } = JSON.parse(await readFile('package.json', 'utf8'));
   const html = (await readFile('src/remote/index.html', 'utf8'))
+    .replace('<meta name="cmdn-package-version" content="">', `<meta name="cmdn-package-version" content="${packageVersion}">`)
     .replace('src="app.js"', `src="app.js?v=${await version('app.js')}"`)
     .replace('href="style.css"', `href="style.css?v=${await version('style.css')}"`);
   await Promise.all(['sw.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'fonts/symbols-license.txt']
     .map(file => copyFile(`src/remote/${file}`, `${out}/${file}`)));
+  if (!html.includes(`content="${packageVersion}"`)) throw new Error('src/remote/index.html lost its cmdn-package-version meta tag.');
   await writeManifest(out, html);
 }
 
