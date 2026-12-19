@@ -855,8 +855,14 @@ fn serves_through_tailscale() {
     let pairing = remote.pairing_code().unwrap();
     fs::write(
         folder.join("info.json"),
-        json!({ "url": status.url, "code": pairing.code, "pairUrl": pairing.url, "qr": pairing.qr_svg.len() })
-            .to_string(),
+        json!({
+            "url": status.url,
+            "code": pairing.code,
+            "pairUrl": pairing.url,
+            "qr": pairing.qr_svg.len(),
+            "login": remote.lock().running.as_ref().unwrap().node.login,
+        })
+        .to_string(),
     )
     .unwrap();
 
