@@ -428,9 +428,12 @@ export class TerminalPane {
   useDesktopSize() {
     this.remoteOwned = false;
     this.element.classList.remove('is-remote-sized');
+    const { cols, rows } = this.terminal;
     this.fit();
-    // No resize event fires when the fitted size equals the phone's, so report it anyway.
-    if (this.running) window.cmdn.resizeTerminal(this.id, this.terminal.cols, this.terminal.rows);
+    // A changed size is reported by onResize; an unchanged one still has to reach the PTY.
+    if (this.running && this.terminal.cols === cols && this.terminal.rows === rows) {
+      window.cmdn.resizeTerminal(this.id, cols, rows);
+    }
   }
 
   setConnected(connected) {
