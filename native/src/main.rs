@@ -4,10 +4,17 @@ mod appearance;
 mod clipboard;
 mod elevated;
 mod folders;
+mod remote;
 mod terminal;
 mod update;
 
-use std::{env, fs, io::Write, path::PathBuf, ptr, sync::Mutex};
+use std::{
+    env, fs,
+    io::Write,
+    path::PathBuf,
+    ptr,
+    sync::{Arc, Mutex},
+};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -27,7 +34,7 @@ use windows_sys::Win32::UI::{
     },
 };
 
-use crate::{appearance::Appearance, folders::*, terminal::*};
+use crate::{appearance::Appearance, folders::*, remote::*, terminal::*};
 
 struct Workspace {
     profile: PathBuf,
@@ -35,6 +42,7 @@ struct Workspace {
     launch: Mutex<Launch>,
     saved_revision: Mutex<u64>,
     terminals: Terminals,
+    remote: Arc<Remote>,
 }
 
 #[derive(Default)]
@@ -267,6 +275,7 @@ fn show_menu(
             .text(format!("close-tab:{key}"), "閉じる"),
         ("app", _) => MenuBuilder::new(&window)
             .text("terminal-appearance", "cmdの表示設定")
+            .text("remote-settings", "スマホから操作")
             .text("check-update", "更新を確認")
             .separator()
             .text("import-folders", "外部cmdのフォルダーを追加")
@@ -403,7 +412,7 @@ fn menu_event(app: &AppHandle, event: MenuEvent) {
             "tray-show" => show_window(app),
             "tray-quit" => quit(app),
             "check-update" => update::check_now(app),
-            "terminal-appearance" | "import-folders" | "refresh-folders" => {
+            "terminal-appearance" | "remote-settings" | "import-folders" | "refresh-folders" => {
                 let _ = app.emit(id, ());
             }
             _ => {}
@@ -465,12 +474,25 @@ fn main() {
                 &env::args().collect::<Vec<_>>(),
                 env::current_dir()?.to_string_lossy().into_owned(),
             );
+            let terminals = Terminals::default();
+            let events = app.handle().clone();
+            let remote = Remote::new(
+                profile.clone(),
+                terminals.clone(),
+                Arc::new(move |event, payload| {
+                    let _ = events.emit_to("main", event, payload);
+                }),
+            );
+            let listener = remote.clone();
+            terminals.set_listener(Arc::new(move |event| listener.on_terminal_event(event)));
+            remote.start_if_enabled();
             app.manage(Workspace {
                 profile,
                 system,
                 launch: Mutex::new(launch),
                 saved_revision: Mutex::new(0),
-                terminals: Terminals::default(),
+                terminals,
+                remote,
             });
 
             let menu = MenuBuilder::new(app)
@@ -537,7 +559,13 @@ fn main() {
             terminal_create,
             terminal_write,
             terminal_resize,
+            terminal_claim,
             terminal_close,
+            remote_status,
+            remote_set_enabled,
+            remote_pairing_code,
+            remote_revoke_device,
+            remote_publish,
             clipboard::paste_clipboard,
             write_clipboard,
             open_url,
@@ -548,7 +576,9 @@ fn main() {
         .expect("Could not start cmdn");
     app.run(|app, event| {
         if matches!(event, tauri::RunEvent::Exit) {
-            app.state::<Workspace>().terminals.close_all();
+            let state = app.state::<Workspace>();
+            state.remote.shutdown();
+            state.terminals.close_all();
         }
     });
 }

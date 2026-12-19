@@ -190,15 +190,19 @@ fn names_images_by_local_time() {
         wSecond: 7,
         wMilliseconds: 8,
     };
-    assert_eq!(image_stem(&time), "clipboard-20260304-050607-008");
+    assert_eq!(
+        image_stem("clipboard", &time),
+        "clipboard-20260304-050607-008"
+    );
 }
 
 #[test]
 fn saves_without_overwriting_and_removes_old_images() {
     let directory = tempfile::tempdir().unwrap();
     let old = directory.path().join("clipboard-20000101-000000-000.png");
+    let old_upload = directory.path().join("remote-20000101-000000-000.jpg");
     let other = directory.path().join("notes.png");
-    for path in [&old, &other] {
+    for path in [&old, &old_upload, &other] {
         fs::write(path, b"old").unwrap();
         let file = fs::File::options().write(true).open(path).unwrap();
         file.set_modified(std::time::SystemTime::now() - STALE_AFTER * 2)
@@ -210,7 +214,17 @@ fn saves_without_overwriting_and_removes_old_images() {
     assert_eq!(fs::read(&first).unwrap(), b"one");
     assert_eq!(fs::read(&second).unwrap(), b"two");
     assert!(!old.exists());
+    assert!(!old_upload.exists());
     assert!(other.exists());
+    let upload = save_image(directory.path(), "remote", "webp", b"three").unwrap();
+    assert!(
+        upload
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("remote-")
+    );
+    assert_eq!(upload.extension().unwrap(), "webp");
 }
 
 // Run with `cargo test -- --ignored --nocapture` after copying something.
