@@ -2,6 +2,7 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { SearchAddon } from '@xterm/addon-search';
 import { WebLinksAddon } from '@xterm/addon-web-links';
+import { formatDroppedPaths } from './shell-paths.js';
 
 export const shellLabels = { cmd: 'cmd', powershell: 'PowerShell', wsl: 'WSL' };
 
@@ -23,30 +24,6 @@ const searchDecorations = {
   activeMatchBorder: '#e8bc7f',
   activeMatchColorOverviewRuler: '#e8bc7f',
 };
-
-// Single place that turns dropped file paths into text typed into a shell.
-export function formatDroppedPaths(paths, shell = 'cmd') {
-  let quoted;
-  if (shell === 'powershell') {
-    quoted = paths.map(path => (/^[A-Za-z0-9_\\:.\-\/]+$/.test(path) ? path : `'${path.replace(/'/g, "''")}'`));
-  } else if (shell === 'wsl') {
-    quoted = paths.map(path => {
-      const wslPath = toWslPath(path);
-      return /^[A-Za-z0-9_\/.\-]+$/.test(wslPath) ? wslPath : `'${wslPath.replace(/'/g, "'\\''")}'`;
-    });
-  } else {
-    quoted = paths.map(path => (/[\s&()^%!;,=`'+@$~\[\]{}]/.test(path) ? `"${path}"` : path));
-  }
-  return `${quoted.join(' ')} `;
-}
-
-function toWslPath(path) {
-  const drive = /^([A-Za-z]):(?:[\\/]|$)/.exec(path);
-  if (drive) return `/mnt/${drive[1].toLowerCase()}/${path.slice(drive[0].length).replace(/\\/g, '/')}`;
-  const wsl = /^\\\\wsl(?:\$|\.localhost)\\[^\\]+(?:\\|$)/i.exec(path);
-  if (wsl) return `/${path.slice(wsl[0].length).replace(/\\/g, '/')}`;
-  return path.replace(/\\/g, '/');
-}
 
 export class TerminalPane {
   constructor(workspace, number, onFocus, onUpdate, onActivity, appearance = {}, shell = 'cmd') {
