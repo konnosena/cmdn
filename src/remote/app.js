@@ -1,0 +1,859 @@
+import { icon } from '../icons.js';
+import { formatDroppedPaths } from '../shell-paths.js';
+import { Connection } from './connection.js';
+import { TerminalView } from './term-view.js';
+
+const tokenKey = 'cmdn-remote-token';
+const enterKey = 'cmdn-remote-enter';
+const shellLabels = { cmd: 'cmd', powershell: 'PowerShell', wsl: 'WSL' };
+const activityLabels = { working: '処理中', blocked: '応答待ち', ready: '入力待ち' };
+const uploadTypes = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/heic'];
+const extraShapes = {
+  back: '<path d="m15 6-6 6 6 6"/>',
+  bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
+  image: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/>',
+  enter: '<path d="m9 10-5 5 5 5"/><path d="M20 4v7a4 4 0 0 1-4 4H4"/>',
+  send: '<path d="M12 19V5m-6 6 6-6 6 6"/>',
+  keyboard: '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M18 13h.01M8 16h8"/>',
+};
+
+function svg(name) {
+  if (!extraShapes[name]) return icon(name);
+  const element = icon('plus');
+  element.innerHTML = extraShapes[name];
+  return element;
+}
+
+function el(tag, props = {}, ...children) {
+  const element = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (key === 'class') element.className = value;
+    else if (key.startsWith('on')) element.addEventListener(key.slice(2), value);
+    else if (key in element && typeof value !== 'string') element[key] = value;
+    else element.setAttribute(key, value);
+  }
+  element.append(...children.filter(child => child !== null && child !== undefined && child !== false));
+  return element;
+}
+
+function button(props, ...children) {
+  return el('button', { type: 'button', ...props }, ...children);
+}
+
+const app = {
+  token: localStorage.getItem(tokenKey) || '',
+  state: null,
+  connection: null,
+  status: 'offline',
+  statusError: '',
+  paneId: null,
+  attachedPane: null,
+  receivingPane: null,
+  starting: new Map(),
+  pendingOpen: null,
+  pairCode: '',
+  ctrl: false,
+  pushOn: false,
+  enter: localStorage.getItem(enterKey) !== 'off',
+  natural: null,
+  sentNatural: '',
+  drafts: new Map(),
+};
+
+const root = document.getElementById('app');
+const toastElement = el('div', { class: 'toast', role: 'status', hidden: true });
+document.body.append(toastElement);
+let toastTimer = 0;
+
+function toast(text, kind = '') {
+  toastElement.textContent = text;
+  toastElement.dataset.kind = kind;
+  toastElement.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toastElement.hidden = true; }, 3200);
+}
+
+// --- viewport ---------------------------------------------------------------
+
+function updateViewport() {
+  const viewport = window.visualViewport;
+  const height = viewport ? viewport.height : window.innerHeight;
+  document.documentElement.style.setProperty('--app-height', `${Math.round(height)}px`);
+  document.documentElement.style.setProperty('--app-top', `${Math.round(viewport ? viewport.offsetTop : 0)}px`);
+  document.body.classList.toggle('keyboard-open', window.innerHeight - height > 120);
+}
+window.visualViewport?.addEventListener('resize', updateViewport);
+window.visualViewport?.addEventListener('scroll', updateViewport);
+window.addEventListener('resize', updateViewport);
+updateViewport();
+
+// --- state helpers ----------------------------------------------------------
+
+function* allPanes() {
+  for (const workspace of app.state?.workspaces || []) {
+    for (const tab of workspace.tabs || []) {
+      for (const pane of tab.panes || []) yield { workspace, tab, pane };
+    }
+  }
+}
+
+function findPane(id) {
+  for (const entry of allPanes()) if (entry.pane.id === id) return entry;
+  return null;
+}
+
+function paneTitle({ tab, pane }) {
+  const name = tab.name || pane.label || shellLabels[pane.shell] || 'cmd';
+  return tab.panes.length > 1 ? `${name} · ${pane.label || shellLabels[pane.shell]} ${pane.number}` : name;
+}
+
+function activityBadge(activity) {
+  if (!activityLabels[activity]) return null;
+  return el('span', { class: 'activity', 'data-activity': activity },
+    el('span', { class: 'activity-icon', 'data-activity': activity }),
+    el('span', { class: 'activity-label' }, activityLabels[activity]));
+}
+
+function shellIcon(shell) {
+  const element = svg(shellLabels[shell] ? shell : 'cmd');
+  element.classList.add('shell-icon');
+  element.dataset.shell = shell;
+  return element;
+}
+
+// --- connection -------------------------------------------------------------
+
+function connect() {
+  app.connection?.close();
+  app.connection = new Connection({
+    token: app.token,
+    onMessage: handleMessage,
+    onBinary: bytes => {
+      if (app.receivingPane && app.receivingPane === app.attachedPane && app.receivingPane === app.paneId) {
+        terminalView.write(bytes);
+      }
+    },
+    onStatus: (status, error = '') => {
+      app.status = status;
+      app.statusError = error;
+      if (status !== 'online') {
+        app.attachedPane = null;
+        app.receivingPane = null;
+      }
+      renderStatus();
+    },
+    onAuthFailed: () => {
+      forgetToken();
+      toast('もう一度ペアリングしてください', 'error');
+    },
+  });
+  app.connection.connect();
+}
+
+function send(message) {
+  return app.connection?.send(message) || false;
+}
+
+function handleMessage(message) {
+  switch (message.type) {
+    case 'state':
+      app.state = message.state || { workspaces: [] };
+      handleState();
+      break;
+    case 'attached':
+      app.receivingPane = message.pane;
+      if (message.pane !== app.paneId || message.pane !== app.attachedPane) break;
+      terminalView.reset(message.cols, message.rows);
+      app.sentNatural = '';
+      scheduleNaturalSize();
+      renderTerminalOverlay();
+      break;
+    case 'size':
+      if (message.pane === app.receivingPane && message.pane === app.paneId) terminalView.setSize(message.cols, message.rows);
+      break;
+    case 'exit':
+      if (message.pane === app.attachedPane) {
+        terminalView.writeNotice(`プロセスが終了しました (コード ${message.code ?? '?'})`);
+        app.attachedPane = null;
+        app.receivingPane = null;
+      }
+      break;
+    case 'error':
+      toast(message.message || 'エラーが発生しました', 'error');
+      break;
+  }
+}
+
+function handleState() {
+  for (const [id, since] of app.starting) {
+    const entry = findPane(id);
+    if (!entry || entry.pane.running || Date.now() - since > 15000) app.starting.delete(id);
+  }
+  if (app.pendingOpen) {
+    const { workspace, known, until } = app.pendingOpen;
+    const created = [...allPanes()].find(entry => entry.workspace.path === workspace && !known.has(entry.pane.id));
+    if (created) {
+      app.pendingOpen = null;
+      openPane(created.pane.id);
+      return;
+    }
+    if (Date.now() > until) app.pendingOpen = null;
+  }
+  render();
+}
+
+// --- routing ----------------------------------------------------------------
+
+function parseHash() {
+  const params = new URLSearchParams(location.hash.slice(1));
+  return { pair: params.get('pair') || '', pane: params.get('pane') || '' };
+}
+
+function route() {
+  const { pair, pane } = parseHash();
+  if (pair) app.pairCode = pair.toUpperCase();
+  if (!app.token) {
+    showPairing();
+    return;
+  }
+  if (pair) history.replaceState(null, '', pane ? `#pane=${encodeURIComponent(pane)}` : location.pathname);
+  if (!app.connection) connect();
+  setPane(pane || null);
+}
+
+function openPane(id) {
+  if (app.paneId === id) return;
+  history.pushState({ fromList: true }, '', `#pane=${encodeURIComponent(id)}`);
+  setPane(id);
+}
+
+function goBack() {
+  if (history.state?.fromList) history.back();
+  else {
+    history.replaceState(null, '', location.pathname);
+    setPane(null);
+  }
+}
+
+window.addEventListener('popstate', route);
+window.addEventListener('hashchange', route);
+navigator.serviceWorker?.addEventListener('message', event => {
+  if (event.data?.type === 'open-pane' && event.data.pane && app.token) openPane(event.data.pane);
+});
+
+function setPane(id) {
+  if (app.paneId !== id && app.attachedPane) {
+    send({ type: 'detach' });
+    app.attachedPane = null;
+    app.receivingPane = null;
+  }
+  // Each pane keeps its own unsent text; an image path is formatted for that pane's shell.
+  if (app.paneId !== id && termScreen) {
+    if (app.paneId) app.drafts.set(app.paneId, termScreen.input.value);
+    termScreen.input.value = (id && app.drafts.get(id)) || '';
+    autosize(termScreen.input);
+  }
+  app.paneId = id;
+  app.ctrl = false;
+  render();
+}
+
+function syncAttach() {
+  if (!app.paneId || app.attachedPane === app.paneId || app.status !== 'online') return;
+  const entry = findPane(app.paneId);
+  if (!entry?.pane.running) return;
+  if (!send({ type: 'attach', pane: app.paneId })) return;
+  app.attachedPane = app.paneId;
+  // The server may refuse (pane not registered yet after start): let a later state retry.
+  clearTimeout(attachTimer);
+  attachTimer = setTimeout(() => {
+    if (app.attachedPane && app.receivingPane !== app.attachedPane) app.attachedPane = null;
+  }, 3000);
+}
+let attachTimer = 0;
+
+function sendNaturalSize() {
+  if (!app.natural || !app.attachedPane) return;
+  const key = `${app.attachedPane}:${app.natural.cols}x${app.natural.rows}`;
+  if (key === app.sentNatural) return;
+  if (send({ type: 'resize', pane: app.attachedPane, ...app.natural })) app.sentNatural = key;
+}
+
+// --- pairing ----------------------------------------------------------------
+
+function defaultDeviceName() {
+  const agent = navigator.userAgent;
+  if (/iPhone/.test(agent)) return 'iPhone';
+  if (/iPad|Macintosh.*Mobile/.test(agent)) return 'iPad';
+  if (/Android/.test(agent)) return 'Android';
+  return 'ブラウザ';
+}
+
+function forgetToken() {
+  app.connection?.close();
+  app.connection = null;
+  app.token = '';
+  app.state = null;
+  app.attachedPane = null;
+  app.receivingPane = null;
+  localStorage.removeItem(tokenKey);
+  showPairing();
+}
+
+function showPairing() {
+  terminalView.blur();
+  const code = el('input', {
+    class: 'field-input code-input', id: 'pair-code', value: app.pairCode,
+    autocomplete: 'off', autocapitalize: 'characters', spellcheck: false, inputmode: 'text', required: true,
+  });
+  const name = el('input', { class: 'field-input', id: 'pair-name', value: defaultDeviceName(), maxlength: '40', autocomplete: 'off', required: true });
+  const error = el('p', { class: 'form-error', role: 'alert' });
+  const submit = el('button', { class: 'primary-button', type: 'submit' }, '接続');
+  code.addEventListener('input', () => {
+    const value = code.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+    if (value !== code.value) code.value = value;
+  });
+  const form = el('form', {
+    class: 'pair-form',
+    onsubmit: async event => {
+      event.preventDefault();
+      error.textContent = '';
+      submit.disabled = true;
+      try {
+        const response = await fetch('/api/pair', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: code.value.trim(), name: name.value.trim() || defaultDeviceName() }),
+        });
+        const body = await response.json().catch(() => ({}));
+        if (!response.ok || !body.token) {
+          error.textContent = typeof body.error === 'string' ? body.error
+            : response.status === 403 ? 'このPCと同じTailscaleアカウントで接続してください'
+              : 'コードが違うか、有効期限が切れています';
+          return;
+        }
+        app.token = body.token;
+        localStorage.setItem(tokenKey, app.token);
+        app.pairCode = '';
+        const { pane } = parseHash();
+        history.replaceState(null, '', pane ? `#pane=${encodeURIComponent(pane)}` : location.pathname);
+        connect();
+        setPane(pane || null);
+        void refreshPushSubscription();
+      } catch {
+        error.textContent = 'PCに接続できません';
+      } finally {
+        submit.disabled = false;
+      }
+    },
+  },
+  el('label', { class: 'field-label', for: 'pair-code' }, 'ペアリングコード'),
+  code,
+  el('label', { class: 'field-label', for: 'pair-name' }, 'このデバイスの名前'),
+  name,
+  error,
+  submit);
+  root.replaceChildren(el('main', { class: 'pair-screen' },
+    el('img', { class: 'pair-logo', src: 'icon-192.png', alt: '' }),
+    el('h1', {}, 'cmdn'),
+    el('p', { class: 'pair-hint' }, 'PCのcmdnで「スマホから操作」を開き、ペアリングコードを表示してください。'),
+    form));
+  if (!app.pairCode) code.focus();
+}
+
+// --- list -------------------------------------------------------------------
+
+let listScreen = null;
+
+function renderList() {
+  if (!listScreen) {
+    listScreen = {
+      status: el('div', { class: 'conn-status', role: 'status' }),
+      body: el('div', { class: 'list-body' }),
+      bell: button({ class: 'icon-button', 'aria-label': '通知', title: '通知', onclick: togglePush }, svg('bell')),
+    };
+    listScreen.element = el('div', { class: 'screen list-screen' },
+      el('header', { class: 'top-bar' },
+        el('h1', { class: 'top-title' }, 'cmdn'),
+        listScreen.bell,
+        button({ class: 'icon-button', 'aria-label': '新しいタブ', title: '新しいタブ', onclick: () => showNewTab() }, svg('plus'))),
+      listScreen.status,
+      listScreen.body);
+    void updateBell();
+  }
+  if (root.firstChild !== listScreen.element) root.replaceChildren(listScreen.element);
+  const workspaces = app.state?.workspaces || [];
+  const groups = workspaces.map(workspace => el('section', { class: 'workspace' },
+    el('div', { class: 'workspace-head' },
+      svg('folder'),
+      el('div', { class: 'workspace-text' },
+        el('div', { class: 'workspace-name truncate' }, workspace.name || workspace.path),
+        el('div', { class: 'workspace-path truncate' }, workspace.path))),
+    ...(workspace.tabs || []).map((tab, index) => renderTab(workspace, tab, index))));
+  if (!app.state) groups.push(el('p', { class: 'empty' }, '接続しています…'));
+  else if (!workspaces.length) groups.push(el('p', { class: 'empty' }, 'PCのcmdnで開いているフォルダーはありません'));
+  groups.push(button({
+    class: 'text-button forget',
+    onclick: () => { if (confirm('このスマホのペアリングを解除しますか？')) forgetToken(); },
+  }, 'ペアリングを解除'));
+  listScreen.body.replaceChildren(...groups);
+}
+
+function renderTab(workspace, tab, index) {
+  const panes = tab.panes || [];
+  if (panes.length === 1) {
+    return el('div', { class: `tab${tab.active ? ' is-active' : ''}` }, paneRow({ workspace, tab, pane: panes[0] }, tab.name || panes[0].label || shellLabels[panes[0].shell]));
+  }
+  return el('div', { class: `tab${tab.active ? ' is-active' : ''}` },
+    el('div', { class: 'tab-head truncate' }, tab.name || `タブ ${index + 1}`),
+    ...panes.map(pane => paneRow({ workspace, tab, pane }, `${pane.label || shellLabels[pane.shell]} ${pane.number}`, true)));
+}
+
+function paneRow({ pane }, label, nested = false) {
+  const starting = app.starting.has(pane.id);
+  const open = () => openPane(pane.id);
+  return el('div', { class: `pane-row${nested ? ' is-nested' : ''}` },
+    button({ class: 'pane-open', onclick: open },
+      shellIcon(pane.shell),
+      el('span', { class: 'pane-label truncate' }, label),
+      activityBadge(pane.activity)),
+    pane.running ? null : button({
+      class: 'start-button',
+      disabled: starting,
+      onclick: () => { startPane(pane.id); open(); },
+    }, starting ? '起動中…' : '起動'));
+}
+
+function startPane(id) {
+  if (!send({ type: 'start', pane: id })) {
+    toast('PCに接続していません', 'error');
+    return;
+  }
+  app.starting.set(id, Date.now());
+  render();
+}
+
+function renderStatus() {
+  const text = app.status === 'online' ? ''
+    : app.status === 'connecting' ? '接続しています…'
+      : `PCに接続できません${app.statusError ? `: ${app.statusError}` : ''}。再接続します…`;
+  for (const target of [listScreen?.status, termScreen?.status]) {
+    if (!target) continue;
+    target.textContent = text;
+    target.hidden = !text;
+  }
+  if (app.status === 'online') syncAttach();
+  renderTerminalOverlay();
+}
+
+// --- new tab ----------------------------------------------------------------
+
+function showNewTab() {
+  const workspaces = app.state?.workspaces || [];
+  const current = app.paneId && findPane(app.paneId)?.workspace.path;
+  let selected = current || app.state?.activeWorkspace || workspaces[0]?.path;
+  const close = () => sheet.remove();
+  const list = el('div', { class: 'sheet-list', role: 'radiogroup', 'aria-label': 'フォルダー' });
+  const renderChoices = () => list.replaceChildren(...workspaces.map(workspace => button({
+    class: 'sheet-choice',
+    role: 'radio',
+    'aria-checked': String(workspace.path === selected),
+    onclick: () => { selected = workspace.path; renderChoices(); },
+  }, svg('folder'), el('span', { class: 'sheet-choice-text' },
+    el('span', { class: 'truncate' }, workspace.name || workspace.path),
+    el('span', { class: 'workspace-path truncate' }, workspace.path)))));
+  renderChoices();
+  const shells = el('div', { class: 'sheet-shells' }, ...Object.entries(shellLabels).map(([shell, label]) => button({
+    class: 'shell-button',
+    disabled: !workspaces.length,
+    onclick: () => {
+      if (!selected) return;
+      if (!send({ type: 'open-tab', workspace: selected, shell })) {
+        toast('PCに接続していません', 'error');
+        return;
+      }
+      const known = new Set([...allPanes()].map(entry => entry.pane.id));
+      app.pendingOpen = { workspace: selected, known, until: Date.now() + 20000 };
+      toast('タブを開いています…');
+      close();
+    },
+  }, shellIcon(shell), label)));
+  const sheet = el('div', { class: 'sheet-backdrop', onclick: event => { if (event.target === sheet) close(); } },
+    el('div', { class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': '新しいタブ' },
+      el('div', { class: 'sheet-head' },
+        el('h2', {}, '新しいタブ'),
+        button({ class: 'icon-button', 'aria-label': '閉じる', onclick: close }, svg('close'))),
+      workspaces.length ? list : el('p', { class: 'empty' }, 'PCのcmdnでフォルダーを開いてください'),
+      shells));
+  document.body.append(sheet);
+}
+
+// --- terminal ---------------------------------------------------------------
+
+let termScreen = null;
+
+const terminalView = new TerminalView({
+  onInput: data => {
+    if (app.ctrl && data.length === 1) {
+      data = controlChar(data) ?? data;
+      setCtrl(false);
+    }
+    sendInput(data);
+  },
+  onNaturalSize: (cols, rows) => {
+    app.natural = { cols, rows };
+    scheduleNaturalSize();
+  },
+  // A text box grown by a long message should not shrink the PTY.
+  extraHeight: () => (termScreen ? Math.max(0, termScreen.input.offsetHeight - 40) : 0),
+});
+let naturalTimer = 0;
+
+function scheduleNaturalSize() {
+  clearTimeout(naturalTimer);
+  naturalTimer = setTimeout(sendNaturalSize, 250);
+}
+
+function controlChar(char) {
+  if (char === '?') return '\x7f';
+  const code = char.toUpperCase().charCodeAt(0);
+  if (code === 32) return '\x00';
+  if (code >= 64 && code <= 95) return String.fromCharCode(code - 64);
+  return null;
+}
+
+function sendInput(data) {
+  if (!data || !app.attachedPane) {
+    if (data) toast('PCに接続していません', 'error');
+    return false;
+  }
+  const sent = send({ type: 'input', pane: app.attachedPane, data, claim: true });
+  if (!sent) toast('PCに接続していません', 'error');
+  return sent;
+}
+
+function setCtrl(on) {
+  app.ctrl = on;
+  termScreen?.ctrl.setAttribute('aria-pressed', String(on));
+}
+
+function arrow(direction) {
+  if (app.ctrl) {
+    setCtrl(false);
+    return `\x1b[1;5${direction}`;
+  }
+  return `${terminalView.applicationCursor ? '\x1bO' : '\x1b['}${direction}`;
+}
+
+function keyButton(label, ariaLabel, action, extra = {}) {
+  return button({
+    class: 'key',
+    'aria-label': ariaLabel,
+    // Keep the text box focused so the on-screen keyboard stays up.
+    onmousedown: event => event.preventDefault(),
+    onclick: action,
+    ...extra,
+  }, label);
+}
+
+function buildTerminalScreen() {
+  const input = el('textarea', {
+    class: 'send-input', rows: 1, placeholder: '入力', 'aria-label': '送信するテキスト',
+    autocomplete: 'off', autocapitalize: 'off', spellcheck: false, enterkeyhint: 'send',
+  });
+  let compositionEnd = 0;
+  input.addEventListener('compositionend', () => { compositionEnd = performance.now(); });
+  input.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' || event.shiftKey) return;
+    if (event.isComposing || event.keyCode === 229 || performance.now() - compositionEnd < 80) return;
+    event.preventDefault();
+    submitText();
+  });
+  input.addEventListener('input', () => autosize(input));
+
+  const fileInput = el('input', { type: 'file', accept: 'image/*', hidden: true, onchange: () => uploadImage(fileInput) });
+  const ctrl = keyButton('Ctrl', 'Ctrl', () => setCtrl(!app.ctrl), { 'aria-pressed': 'false' });
+  const enter = button({
+    class: 'icon-button enter-toggle',
+    'aria-label': '送信時にEnterを押す',
+    title: '送信時にEnterを押す',
+    'aria-pressed': String(app.enter),
+    onmousedown: event => event.preventDefault(),
+    onclick: () => {
+      app.enter = !app.enter;
+      localStorage.setItem(enterKey, app.enter ? 'on' : 'off');
+      enter.setAttribute('aria-pressed', String(app.enter));
+    },
+  }, svg('enter'));
+
+  const screen = {
+    input,
+    ctrl,
+    title: el('div', { class: 'term-title truncate' }),
+    subtitle: el('div', { class: 'term-subtitle truncate' }),
+    shell: el('span', { class: 'term-shell' }),
+    activity: el('span', { class: 'term-activity' }),
+    status: el('div', { class: 'conn-status', role: 'status' }),
+    overlay: el('div', { class: 'term-overlay', hidden: true }),
+    area: el('div', { class: 'term-area' }),
+  };
+  screen.element = el('div', { class: 'screen term-screen' },
+    el('header', { class: 'top-bar' },
+      button({ class: 'icon-button', 'aria-label': '一覧に戻る', onclick: goBack }, svg('back')),
+      screen.shell,
+      el('div', { class: 'term-heading' }, screen.title, screen.subtitle),
+      screen.activity,
+      button({
+        class: 'icon-button', 'aria-label': 'キーボードで直接入力', title: 'キーボードで直接入力',
+        onclick: () => terminalView.focus(),
+      }, svg('keyboard'))),
+    screen.status,
+    screen.area,
+    el('div', { class: 'key-bar', role: 'toolbar', 'aria-label': '特殊キー' },
+      keyButton('Esc', 'Esc', () => sendKey('\x1b')),
+      keyButton('Tab', 'Tab', () => sendKey('\t')),
+      keyButton('⇧Tab', 'Shift+Tab', () => sendKey('\x1b[Z')),
+      keyButton('↑', '上', () => sendInput(arrow('A'))),
+      keyButton('↓', '下', () => sendInput(arrow('B'))),
+      keyButton('⏎', 'Enter', () => sendKey('\r')),
+      ctrl,
+      keyButton('^C', 'Ctrl+C', () => sendKey('\x03')),
+      keyButton('←', '左', () => sendInput(arrow('D'))),
+      keyButton('→', '右', () => sendInput(arrow('C')))),
+    el('form', { class: 'send-row', onsubmit: event => { event.preventDefault(); submitText(); } },
+      button({
+        class: 'icon-button', 'aria-label': '画像を送る', title: '画像を送る',
+        onclick: () => fileInput.click(),
+      }, svg('image')),
+      fileInput,
+      input,
+      enter,
+      el('button', { class: 'send-button', type: 'submit', 'aria-label': '送信', onmousedown: event => event.preventDefault() }, svg('send'))));
+  screen.area.append(screen.overlay);
+  return screen;
+}
+
+function sendKey(data) {
+  setCtrl(false);
+  sendInput(data);
+}
+
+function autosize(input) {
+  input.style.height = 'auto';
+  input.style.height = `${Math.min(input.scrollHeight, 120)}px`;
+}
+
+function submitText() {
+  const { input } = termScreen;
+  const text = input.value;
+  if (app.ctrl && text.length === 1 && controlChar(text)) {
+    if (sendInput(controlChar(text))) input.value = '';
+    setCtrl(false);
+    return;
+  }
+  if (!text && !app.enter) return;
+  let data = text.replace(/\r?\n/g, '\r');
+  if (text.includes('\n') && terminalView.bracketedPaste) data = `\x1b[200~${data}\x1b[201~`;
+  if (app.enter) data += '\r';
+  if (sendInput(data)) {
+    input.value = '';
+    autosize(input);
+  }
+}
+
+async function uploadImage(fileInput) {
+  const file = fileInput.files?.[0];
+  fileInput.value = '';
+  if (!file) return;
+  const type = file.type || ({ heic: 'image/heic', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png' })[file.name.split('.').pop().toLowerCase()];
+  if (!uploadTypes.includes(type)) {
+    toast('PNG・JPEG・GIF・WebP・HEICの画像を選んでください', 'error');
+    return;
+  }
+  if (file.size > 20 * 1024 * 1024) {
+    toast('20MB以下の画像を選んでください', 'error');
+    return;
+  }
+  const entry = findPane(app.paneId);
+  toast('画像を送っています…');
+  try {
+    const response = await fetch('/api/upload', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${app.token}`, 'Content-Type': type },
+      body: file,
+    });
+    if (response.status === 401) {
+      forgetToken();
+      return;
+    }
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok || !body.path) throw new Error(body.error || '');
+    const text = formatDroppedPaths([body.path], entry?.pane.shell || 'cmd');
+    const { input } = termScreen;
+    const start = input.selectionStart ?? input.value.length;
+    const before = input.value.slice(0, start);
+    const spacer = before && !/\s$/.test(before) ? ' ' : '';
+    input.value = `${before}${spacer}${text}${input.value.slice(input.selectionEnd ?? start)}`;
+    autosize(input);
+    toast('画像のパスを入力しました');
+  } catch (error) {
+    toast(`画像を送れませんでした${error.message ? `: ${error.message}` : ''}`, 'error');
+  }
+}
+
+function renderTerminal() {
+  if (!termScreen) termScreen = buildTerminalScreen();
+  if (root.firstChild !== termScreen.element) {
+    root.replaceChildren(termScreen.element);
+    terminalView.mount(termScreen.area);
+  }
+  const entry = findPane(app.paneId);
+  if (entry) {
+    termScreen.title.textContent = paneTitle(entry);
+    termScreen.subtitle.textContent = entry.workspace.name || entry.workspace.path;
+    termScreen.shell.replaceChildren(shellIcon(entry.pane.shell));
+    termScreen.activity.replaceChildren(activityBadge(entry.pane.activity) || '');
+    document.title = `${paneTitle(entry)} - cmdn`;
+  } else if (app.state) {
+    termScreen.title.textContent = 'ペインが見つかりません';
+    termScreen.subtitle.textContent = '';
+    termScreen.shell.replaceChildren();
+    termScreen.activity.replaceChildren();
+  }
+  renderStatus();
+}
+
+function renderTerminalOverlay() {
+  if (!termScreen || !app.paneId) return;
+  const entry = findPane(app.paneId);
+  const { overlay } = termScreen;
+  let content = null;
+  if (!app.state) content = el('p', {}, '接続しています…');
+  else if (!entry) content = el('div', { class: 'overlay-box' }, el('p', {}, 'このペインは閉じられました'), button({ class: 'primary-button', onclick: goBack }, '一覧に戻る'));
+  else if (!entry.pane.running) {
+    const starting = app.starting.has(entry.pane.id);
+    content = el('div', { class: 'overlay-box' },
+      el('p', {}, starting ? '起動しています…' : 'このペインはまだ起動していません'),
+      starting ? null : button({ class: 'primary-button', onclick: () => startPane(entry.pane.id) }, '起動'));
+  }
+  overlay.replaceChildren(...(content ? [content] : []));
+  overlay.hidden = !content;
+}
+
+// --- push -------------------------------------------------------------------
+
+function pushSupported() {
+  return 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+}
+
+async function currentSubscription() {
+  if (!pushSupported()) return null;
+  const registration = await navigator.serviceWorker.getRegistration('/');
+  return registration ? registration.pushManager.getSubscription() : null;
+}
+
+async function updateBell() {
+  if (!listScreen) return;
+  const subscription = await currentSubscription().catch(() => null);
+  const on = Boolean(subscription) && Notification.permission === 'granted';
+  app.pushOn = on;
+  listScreen.bell.setAttribute('aria-pressed', String(on));
+  listScreen.bell.title = on ? '通知をオフにする' : '通知を有効にする';
+  listScreen.bell.setAttribute('aria-label', listScreen.bell.title);
+}
+
+function base64UrlToBytes(text) {
+  const base64 = text.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(text.length / 4) * 4, '=');
+  return Uint8Array.from(atob(base64), char => char.charCodeAt(0));
+}
+
+async function api(path, options = {}) {
+  const response = await fetch(path, {
+    ...options,
+    headers: { Authorization: `Bearer ${app.token}`, ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...options.headers },
+  });
+  if (response.status === 401) {
+    forgetToken();
+    throw new Error('unauthorized');
+  }
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.status === 204 ? null : response.json().catch(() => null);
+}
+
+async function togglePush() {
+  if (!pushSupported()) {
+    const ios = /iPhone|iPad/.test(navigator.userAgent);
+    toast(ios && !navigator.standalone ? '通知はホーム画面に追加したcmdnで使えます' : 'このブラウザは通知に対応していません', 'error');
+    return;
+  }
+  if (app.pushOn) {
+    try {
+      await (await currentSubscription())?.unsubscribe();
+      await api('/api/push', { method: 'DELETE' });
+      toast('通知をオフにしました');
+    } catch {
+      toast('通知をオフにできませんでした', 'error');
+    }
+    void updateBell();
+    return;
+  }
+  // Ask first, while the tap still counts as a user gesture.
+  const permission = await Notification.requestPermission();
+  if (permission !== 'granted') {
+    toast('通知が許可されていません', 'error');
+    return;
+  }
+  try {
+    await subscribePush();
+    toast('通知を有効にしました');
+  } catch {
+    toast('通知を有効にできませんでした', 'error');
+  }
+  void updateBell();
+}
+
+async function subscribePush() {
+  const registration = await navigator.serviceWorker.ready;
+  const { publicKey } = await api('/api/vapid');
+  const options = { userVisibleOnly: true, applicationServerKey: base64UrlToBytes(publicKey) };
+  let subscription;
+  try {
+    subscription = await registration.pushManager.subscribe(options);
+  } catch (error) {
+    // A subscription made with another key has to go first.
+    const old = await registration.pushManager.getSubscription();
+    if (!old) throw error;
+    await old.unsubscribe();
+    subscription = await registration.pushManager.subscribe(options);
+  }
+  await api('/api/push', { method: 'POST', body: JSON.stringify({ subscription: subscription.toJSON() }) });
+}
+
+// After re-pairing the browser still holds a subscription the new device entry does not know.
+async function refreshPushSubscription() {
+  if (!pushSupported() || Notification.permission !== 'granted' || !app.token) return;
+  const subscription = await currentSubscription().catch(() => null);
+  if (subscription) {
+    await api('/api/push', { method: 'POST', body: JSON.stringify({ subscription: subscription.toJSON() }) }).catch(() => {});
+  }
+}
+
+// --- render -----------------------------------------------------------------
+
+function render() {
+  if (!app.token) return;
+  if (app.paneId) renderTerminal();
+  else {
+    terminalView.blur();
+    document.title = 'cmdn';
+    renderList();
+    renderStatus();
+  }
+  syncAttach();
+}
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
+}
+route();
+if (app.token) void refreshPushSubscription();
