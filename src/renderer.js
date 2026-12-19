@@ -42,6 +42,9 @@ let remoteStatus;
 let remoteBusy = false;
 let remoteSwitchTarget;
 let remoteActionError;
+// Counts pushed `remote-status` events, so that a command's result never
+// replaces a status pushed while the command ran.
+let remoteStatusPushes = 0;
 let pairing;
 
 const tree = new FolderTree(get('folder-tree'), showError);
@@ -147,11 +150,15 @@ function deviceRow(device) {
   const created = formatRemoteTime(device.created);
   const expires = formatRemoteDate(device.expiresAt);
   const parts = [];
-  if (device.connected === true) parts.push(['接続中', 'remote-device-state']);
-  if (device.passkey === false) parts.push(['パスキー未登録', 'remote-device-warn']);
-  parts.push([lastSeen ? `最終接続 ${lastSeen}` : created ? `登録 ${created}` : '']);
-  if (device.push) parts.push(['通知オン']);
-  if (expires) parts.push([`期限 ${expires}`]);
+  if (device.pending === true) {
+    parts.push(['登録待ち', 'remote-device-warn']);
+  } else {
+    if (device.connected === true) parts.push(['接続中', 'remote-device-state']);
+    if (device.passkey === false) parts.push(['パスキー未登録', 'remote-device-warn']);
+    parts.push([lastSeen ? `最終接続 ${lastSeen}` : created ? `登録 ${created}` : '']);
+    if (device.push) parts.push(['通知オン']);
+    if (expires) parts.push([`期限 ${expires}`]);
+  }
   meta.append(...parts.filter(([text]) => text).flatMap(([text, className], index) => {
     const part = document.createElement('span');
     part.textContent = text;
@@ -178,8 +185,10 @@ function renderRemote() {
   // A pairing code is single use, so a new device ends it.
   if (pairing && (!status.running || devices.some(device => !pairing.devices.has(device.id)))) clearPairing();
 
+  // Controls stay enabled while busy so they keep keyboard focus; their
+  // handlers ignore input until the call finishes.
+  remoteDialog.setAttribute('aria-busy', String(remoteBusy));
   remoteSwitch.checked = remoteSwitchTarget ?? Boolean(status.enabled);
-  remoteSwitch.disabled = remoteBusy;
   const starting = Boolean(status.enabled && !status.running);
   const state = get('remote-state');
   state.hidden = !starting;
@@ -202,7 +211,6 @@ function renderRemote() {
   get('remote-expiry-row').hidden = !status.running;
   const days = status.expiryDays === undefined ? 30 : status.expiryDays;
   get('remote-expiry-days').value = days === null ? 'none' : String(days);
-  get('remote-expiry-days').disabled = remoteBusy;
   get('remote-devices-section').hidden = !devices.length;
   get('remote-devices').replaceChildren(...devices.map(deviceRow));
 }
@@ -213,9 +221,10 @@ async function remoteAction(action) {
   remoteBusy = true;
   remoteActionError = undefined;
   renderRemote();
+  const pushes = remoteStatusPushes;
   try {
     const status = await action();
-    if (status && typeof status === 'object') remoteStatus = status;
+    if (status && typeof status === 'object' && pushes === remoteStatusPushes) remoteStatus = status;
   } catch (error) {
     remoteActionError = error.message || String(error);
   } finally {
@@ -1218,6 +1227,7 @@ api.onRemoteSettings(() => void initialized.then(openRemoteSettings));
 api.onRemoteStatus(status => {
   if (!status || typeof status !== 'object') return;
   remoteStatus = status;
+  remoteStatusPushes++;
   // The native side may have dropped earlier trees while it was off.
   schedulePublish();
   renderRemote();
@@ -1247,12 +1257,20 @@ remoteDialog.addEventListener('close', () => {
   remoteActionError = undefined;
 });
 remoteSwitch.addEventListener('change', () => {
+  if (remoteBusy) {
+    renderRemote();
+    return;
+  }
   const enabled = remoteSwitch.checked;
   remoteSwitchTarget = enabled;
   if (!enabled) clearPairing();
   void remoteAction(() => api.setRemoteEnabled(enabled)).then(schedulePublish);
 });
 get('remote-expiry-days').addEventListener('change', event => {
+  if (remoteBusy) {
+    renderRemote();
+    return;
+  }
   const value = event.target.value;
   void remoteAction(() => api.setRemoteExpiry(value === 'none' ? null : Number(value)));
 });
