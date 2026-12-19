@@ -57,6 +57,8 @@ const app = {
   enter: localStorage.getItem(enterKey) !== 'off',
   natural: null,
   sentNatural: '',
+  // Panes started/opened from the phone: claim the PTY size once after the first resize.
+  claimOnAttach: new Set(),
   drafts: new Map(),
 };
 
@@ -194,6 +196,7 @@ function handleState() {
     const created = [...allPanes()].find(entry => entry.workspace.path === workspace && !known.has(entry.pane.id));
     if (created) {
       app.pendingOpen = null;
+      app.claimOnAttach.add(created.pane.id);
       openPane(created.pane.id);
       return;
     }
@@ -276,7 +279,11 @@ function sendNaturalSize() {
   if (!app.natural || !app.attachedPane) return;
   const key = `${app.attachedPane}:${app.natural.cols}x${app.natural.rows}`;
   if (key === app.sentNatural) return;
-  if (send({ type: 'resize', pane: app.attachedPane, ...app.natural })) app.sentNatural = key;
+  if (!send({ type: 'resize', pane: app.attachedPane, ...app.natural })) return;
+  app.sentNatural = key;
+  if (app.claimOnAttach.delete(app.attachedPane)) {
+    send({ type: 'input', pane: app.attachedPane, data: '', claim: true });
+  }
 }
 
 // --- pairing ----------------------------------------------------------------
@@ -430,6 +437,7 @@ function startPane(id) {
     return;
   }
   app.starting.set(id, Date.now());
+  app.claimOnAttach.add(id);
   render();
 }
 
