@@ -55,6 +55,7 @@
   <div id="new-tab-menu" class="new-tab-menu" role="menu" aria-label="新しいタブ" tabindex="-1" hidden></div>
   <footer class="status-bar">
     <div id="notice" class="notice" role="status"></div>
+    <button id="remote-indicator" class="remote-indicator" type="button" hidden><span>スマホ接続中</span></button>
     <div id="terminal-status" class="terminal-status"></div>
   </footer>
   <dialog id="terminal-appearance" aria-labelledby="terminal-appearance-title">
@@ -110,6 +111,15 @@
         </div>
       </div>
     </div>
+    <label id="remote-expiry-row" class="remote-expiry-row" hidden>
+      <span>使っていない端末の登録を解除</span>
+      <select id="remote-expiry-days">
+        <option value="7">7日</option>
+        <option value="30">30日</option>
+        <option value="90">90日</option>
+        <option value="none">無期限</option>
+      </select>
+    </label>
     <div id="remote-devices-section" class="remote-devices" hidden>
       <h3 id="remote-devices-title">登録した端末</h3>
       <ul id="remote-devices" aria-labelledby="remote-devices-title"></ul>

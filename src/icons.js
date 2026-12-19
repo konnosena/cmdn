@@ -5,6 +5,7 @@ const shapes = {
   wsl: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 8.5c-.6-.9-1.8-1.2-3-1.2-1.6 0-2.8.9-2.8 2.2 0 3 5.8 1.6 5.8 4.6 0 1.4-1.3 2.3-3 2.3-1.3 0-2.5-.5-3.1-1.4M12 5.5v13"/>',
   sidebar: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>',
   folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
+  phone: '<rect x="7" y="2.5" width="10" height="19" rx="2.2"/><path d="M11 18.5h2"/>',
   menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
   drive: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 14h18m-4 2.5h1"/>',
   chevron: '<path d="m9 6 6 6-6 6"/>',

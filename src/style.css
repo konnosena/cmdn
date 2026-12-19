@@ -258,6 +258,9 @@ svg { width: 17px; height: 17px; display: block; flex: none; }
 .notice { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .notice[data-kind=error] { color: #ffa2aa; }
 .terminal-status { font-variant-numeric: tabular-nums; }
+.remote-indicator { display: flex; align-items: center; gap: 5px; height: 100%; padding: 0 6px; color: var(--highlight); font-size: 11px; }
+.remote-indicator:hover { background: var(--hover); }
+.remote-indicator svg { width: 13px; height: 13px; }
 
 #terminal-appearance, #remote-settings {
   width: min(440px, calc(100% - 32px));
@@ -324,4 +327,10 @@ svg { width: 17px; height: 17px; display: block; flex: none; }
 .remote-device + .remote-device { border-top: 1px solid var(--line); }
 .remote-device-details { display: grid; flex: 1; min-width: 0; }
 .remote-device-meta { color: var(--secondary); font-size: 11px; }
+.remote-expiry-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+.remote-expiry-row select { min-height: 28px; padding: 2px 6px; border: 1px solid var(--control-border); border-radius: 5px; background: var(--control); }
+.remote-expiry-row select:focus-visible { outline: 1px solid var(--highlight); outline-offset: 1px; }
+.remote-device-meta span { white-space: nowrap; }
+.remote-device-state { color: var(--highlight); }
+.remote-device-warn { color: #f0c040; }
 .remote-note { color: var(--secondary); font-size: 12px; }
