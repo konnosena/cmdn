@@ -61,30 +61,45 @@ impl WebApp {
     }
 }
 
-/// A relative name made of plain parts, such as `fonts/symbols.woff2`.
+/// A relative name made of plain parts, such as `fonts/symbols.woff2`, that
+/// Windows opens as written: no `.` or `..`, no trailing dot, no device name.
 fn plain_name(name: &str) -> bool {
     name.len() <= 128
         && name.split('/').all(|part| {
-            !part.is_empty()
-                && part != "."
-                && part != ".."
+            let stem = part
+                .split('.')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            let numbered = stem.len() == 4
+                && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.as_bytes()[3].is_ascii_digit();
+            part.bytes()
+                .next()
+                .is_some_and(|byte| byte.is_ascii_alphanumeric())
+                && !part.ends_with('.')
                 && part
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+                && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+                && !numbered
         })
 }
 
-/// A regular file of at most `limit` bytes.
+/// A regular file of at most `limit` bytes. A link is not followed.
 fn read_capped(path: &Path, limit: u64) -> Option<Vec<u8>> {
-    if !fs::symlink_metadata(path).ok()?.is_file() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
         return None;
     }
     let mut bytes = Vec::new();
-    fs::File::open(path)
-        .ok()?
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
     (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
@@ -248,7 +263,13 @@ mod tests {
 
     #[test]
     fn names_stay_inside_the_folder() {
-        for name in ["index.html", "fonts/symbols.woff2", "app.js.LEGAL.txt"] {
+        for name in [
+            "index.html",
+            "fonts/symbols.woff2",
+            "app.js.LEGAL.txt",
+            "console.js",
+            "com10.js",
+        ] {
             assert!(plain_name(name), "{name}");
         }
         for name in [
@@ -263,6 +284,13 @@ mod tests {
             "index.html:stream",
             "名前.js",
             "a b.js",
+            ".hidden",
+            "app.js.",
+            "con",
+            "NUL.js",
+            "fonts/aux.woff2",
+            "com1.txt",
+            "Lpt9.css",
         ] {
             assert!(!plain_name(name), "{name}");
         }
