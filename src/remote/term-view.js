@@ -54,6 +54,8 @@ export class TerminalView {
     this.ringTimer = 0;
     this.lastUserEvent = -Infinity;
     this.natural = null;
+    this.flingFrame = 0;
+    this.flingV = 0;
 
     this.element = document.createElement('div');
     this.element.className = 'term-scroll';
@@ -128,6 +130,7 @@ export class TerminalView {
   // Called on {type:"attached"}: the next binary frame is the ring replay.
   reset(cols, rows) {
     clearTimeout(this.ringTimer);
+    this.stopFling();
     this.terminal.reset();
     this.setSize(cols, rows);
     this.replaying = true;
@@ -142,6 +145,7 @@ export class TerminalView {
   // Forget everything on screen, e.g. when the app locks.
   clear() {
     clearTimeout(this.ringTimer);
+    this.stopFling();
     this.expectRing = false;
     this.replaying = false;
     this.terminal.reset();
@@ -236,7 +240,7 @@ export class TerminalView {
     this.onNaturalSize(cols, rows);
   }
 
-  // xterm 6 has no touch scrolling of its own.
+  // xterm 6 has no touch scrolling of its own; this adds drag and fling (momentum) scrolling.
   installTouchScroll() {
     const surface = this.terminal.element;
     let startX = 0;
@@ -244,12 +248,53 @@ export class TerminalView {
     let lastY = 0;
     let carry = 0;
     let vertical = null;
+    let samples = []; // recent {t, y} of the drag, for the release velocity
+    let caught = 0; // velocity (px/ms) of the fling this touch stopped
+    let tapStop = false; // this touch started by stopping a fling
+    const scrollBy = px => {
+      const cell = this.screen.offsetHeight / this.terminal.rows || 14;
+      carry += px;
+      const lines = Math.trunc(carry / cell);
+      if (lines) {
+        carry -= lines * cell;
+        this.terminal.scrollLines(lines);
+      }
+    };
+    const fling = (v, from) => {
+      let prev = from; // event.timeStamp and rAF timestamps share one clock
+      const step = now => {
+        const dt = Math.min(50, Math.max(0, now - prev));
+        prev = now;
+        const buffer = this.terminal.buffer.active;
+        scrollBy(v * dt);
+        v *= Math.exp(-dt / 500); // iOS deceleration 0.998/ms: -1/ln(0.998) is about 500 ms
+        const atEdge = v < 0 ? buffer.viewportY === 0 : buffer.viewportY >= buffer.baseY;
+        if (Math.abs(v) < 0.02 || atEdge || !this.element.isConnected) {
+          this.stopFling();
+          return;
+        }
+        this.flingV = v;
+        this.flingFrame = requestAnimationFrame(step);
+      };
+      this.flingV = v;
+      this.flingFrame = requestAnimationFrame(step);
+    };
     surface.addEventListener('touchstart', event => {
-      if (event.touches.length !== 1) return;
+      if (event.touches.length !== 1) {
+        this.stopFling();
+        caught = 0;
+        tapStop = false;
+        samples = [];
+        return;
+      }
+      caught = this.flingV;
+      tapStop = this.flingFrame !== 0;
+      this.stopFling();
       startX = event.touches[0].clientX;
       startY = lastY = event.touches[0].clientY;
       carry = 0;
       vertical = null;
+      samples = [];
     }, { passive: true });
     surface.addEventListener('touchmove', event => {
       if (event.touches.length !== 1) return;
@@ -260,15 +305,38 @@ export class TerminalView {
       }
       if (!vertical) return;
       event.preventDefault();
-      const cell = this.screen.offsetHeight / this.terminal.rows || 14;
-      carry += lastY - clientY;
+      samples.push({ t: event.timeStamp, y: clientY });
+      while (samples[0].t < event.timeStamp - 100) samples.shift();
+      scrollBy(lastY - clientY);
       lastY = clientY;
-      const lines = Math.trunc(carry / cell);
-      if (lines) {
-        carry -= lines * cell;
-        this.terminal.scrollLines(lines);
-      }
     }, { passive: false });
+    const release = event => {
+      if (event.touches.length) return;
+      if (vertical) {
+        const first = samples[0];
+        const last = samples[samples.length - 1];
+        // A finger held still before lifting does not fling.
+        let v = last && first !== last && event.timeStamp - last.t <= 50 ? (first.y - last.y) / (last.t - first.t) : 0;
+        if (Math.abs(v) < 0.1) v = 0;
+        else if (v * caught > 0) v += caught; // repeated flicks in one direction speed up
+        if (v) fling(v, event.timeStamp);
+      } else if (tapStop) {
+        // The tap only caught the fling; it must not focus the terminal and raise the keyboard.
+        event.preventDefault();
+      }
+      vertical = null;
+      tapStop = false;
+      caught = 0;
+      samples = [];
+    };
+    surface.addEventListener('touchend', release, { passive: false });
+    surface.addEventListener('touchcancel', release, { passive: false });
+  }
+
+  stopFling() {
+    cancelAnimationFrame(this.flingFrame);
+    this.flingFrame = 0;
+    this.flingV = 0;
   }
 
   focus() {
