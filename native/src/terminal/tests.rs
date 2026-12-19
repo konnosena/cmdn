@@ -70,7 +70,7 @@ setInterval(() => {}, 100);
                 directory.path().into(),
                 system.clone(),
                 Shell::Cmd,
-                size(90, 24),
+                pty_size(90, 24),
                 output,
             )
             .unwrap();
@@ -144,7 +144,7 @@ fn idle_shells_do_not_count_as_running_programs() {
                 directory.path().into(),
                 system.clone(),
                 shell,
-                size(90, 24),
+                pty_size(90, 24),
                 output,
             )
             .unwrap();

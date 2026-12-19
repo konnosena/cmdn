@@ -18,11 +18,17 @@ use tauri::{
 
 use crate::Workspace;
 
+mod activity;
 mod interrupt;
+mod shared;
 #[cfg(test)]
 mod tests;
 
+pub use activity::PaneActivity;
+use activity::{ActivityTracker, Effect, STATUS_PROBE_REPLY};
 pub use interrupt::run_helper as run_interrupt_helper;
+pub use shared::{Owner, PaneEvent, Size};
+use shared::{Shared, SizeChange, Subscriber};
 
 const SHUTDOWN_POLL: Duration = Duration::from_millis(250);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -53,6 +59,7 @@ struct Session {
     shell: Shell,
     input: mpsc::Sender<Input>,
     killer: Arc<Mutex<Box<dyn ChildKiller + Send + Sync>>>,
+    shared: Arc<Mutex<Shared>>,
 }
 
 impl Session {
@@ -62,10 +69,36 @@ impl Session {
     }
 }
 
+/// What terminals report to the rest of cmdn, outside the desktop channel.
+pub enum TerminalEvent {
+    Activity {
+        id: String,
+        from: PaneActivity,
+        to: PaneActivity,
+    },
+    /// The PTY size or its owner changed.
+    Size {
+        id: String,
+        size: Size,
+        owner: Owner,
+    },
+}
+
+pub type Listener = Arc<dyn Fn(TerminalEvent) + Send + Sync>;
+
 #[derive(Default)]
 struct TerminalState {
     sessions: HashMap<String, Session>,
     shutting_down: bool,
+    listener: Option<Listener>,
+    next_subscriber: u64,
+}
+
+/// What a remote viewer receives when it attaches to a terminal.
+pub struct Attached {
+    pub subscriber: u64,
+    pub replay: Vec<u8>,
+    pub size: Size,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -207,7 +240,105 @@ impl Terminals {
         }
     }
 
-    fn start(
+    pub fn set_listener(&self, listener: Listener) {
+        self.0.lock().unwrap().listener = Some(listener);
+    }
+
+    fn session(&self, id: &str) -> Option<(Session, Option<Listener>)> {
+        let state = self.0.lock().unwrap();
+        let session = state.sessions.get(id)?.clone();
+        Some((session, state.listener.clone()))
+    }
+
+    fn arbitrate(&self, id: &str, change: impl FnOnce(&mut shared::Sizes) -> Option<SizeChange>) {
+        let Some((session, listener)) = self.session(id) else {
+            return;
+        };
+        let change = {
+            let mut shared = session.shared.lock().unwrap();
+            let change = change(&mut shared.sizes);
+            if let Some(change) = &change
+                && change.resized
+            {
+                let size = change.size;
+                let _ = session
+                    .input
+                    .send(Input::Resize(pty_size(size.cols, size.rows)));
+                shared.broadcast(|| PaneEvent::Size(size));
+            }
+            change
+        };
+        if let (Some(change), Some(listener)) = (change, listener) {
+            listener(TerminalEvent::Size {
+                id: id.into(),
+                size: change.size,
+                owner: change.owner,
+            });
+        }
+    }
+
+    /// Real user input on one side makes that side's size the PTY size.
+    pub fn claim(&self, id: &str, owner: Owner) {
+        self.arbitrate(id, |sizes| sizes.claim(owner));
+    }
+
+    pub fn resize(&self, id: &str, owner: Owner, size: Size) {
+        self.arbitrate(id, |sizes| match owner {
+            Owner::Desktop => sizes.desktop_resized(size),
+            Owner::Remote => sizes.remote_resized(size),
+        });
+    }
+
+    pub fn write(&self, id: &str, data: String) {
+        self.input(id, Input::Write(data));
+    }
+
+    /// Registers a remote viewer and returns the output so far, with no gap or
+    /// overlap between the replay and the events sent to `subscriber`.
+    pub fn attach(&self, id: &str, subscriber: Subscriber) -> Option<Attached> {
+        let (session, number) = {
+            let mut state = self.0.lock().unwrap();
+            let session = state.sessions.get(id)?.clone();
+            state.next_subscriber += 1;
+            (session, state.next_subscriber)
+        };
+        let mut shared = session.shared.lock().unwrap();
+        shared.subscribers.push((number, subscriber));
+        Some(Attached {
+            subscriber: number,
+            replay: shared.ring.bytes().to_vec(),
+            size: shared.sizes.applied,
+        })
+    }
+
+    pub fn detach(&self, id: &str, subscriber: u64) {
+        if let Some((session, _)) = self.session(id) {
+            session
+                .shared
+                .lock()
+                .unwrap()
+                .subscribers
+                .retain(|(number, _)| *number != subscriber);
+        }
+    }
+
+    /// The activity each running terminal's program reports.
+    pub fn activities(&self) -> HashMap<String, PaneActivity> {
+        let sessions: Vec<_> = self
+            .0
+            .lock()
+            .unwrap()
+            .sessions
+            .iter()
+            .map(|(id, session)| (id.clone(), session.shared.clone()))
+            .collect();
+        sessions
+            .into_iter()
+            .map(|(id, shared)| (id, shared.lock().unwrap().activity))
+            .collect()
+    }
+
+    pub(crate) fn start(
         self,
         id: String,
         directory: PathBuf,
@@ -230,13 +361,19 @@ impl Terminals {
         let (input, commands) = mpsc::channel();
         let pid = child.process_id().ok_or("Missing shell process ID")?;
         let mut startup = (shell == Shell::Wsl).then(|| input.clone());
+        let answers = input.clone();
+        let shared = Arc::new(Mutex::new(Shared::new(Size {
+            cols: size.cols,
+            rows: size.rows,
+        })));
         let session = Session {
             id: pid,
             shell,
             input,
             killer: Arc::new(Mutex::new(child.clone_killer())),
+            shared: shared.clone(),
         };
-        {
+        let listener = {
             let mut state = self.0.lock().unwrap();
             if state.shutting_down || state.sessions.contains_key(&id) {
                 session.stop();
@@ -248,12 +385,16 @@ impl Terminals {
                 .into());
             }
             state.sessions.insert(id.clone(), session);
-        }
+            state.listener.clone()
+        };
 
         let data = output.clone();
+        let drain_shared = shared.clone();
+        let drain_id = id.clone();
         let drain = thread::spawn(move || {
             let mut buffer = [0; 8193];
             let mut chunks = 0;
+            let mut tracker = ActivityTracker::default();
             while let Ok(length) = reader.read(&mut buffer[1..]) {
                 if length == 0 {
                     break;
@@ -263,6 +404,31 @@ impl Terminals {
                     chunks += 1;
                     if answer_startup_queries(&mut message, input) || chunks >= 4 {
                         startup = None;
+                    }
+                }
+                let effects = tracker.feed(&message[1..]);
+                {
+                    let mut shared = drain_shared.lock().unwrap();
+                    shared.ring.push(&message[1..]);
+                    shared.activity = tracker.activity();
+                    if !shared.subscribers.is_empty() {
+                        shared.broadcast(|| PaneEvent::Data(message[1..].to_vec()));
+                    }
+                }
+                for effect in effects {
+                    match effect {
+                        Effect::Probe => {
+                            let _ = answers.send(Input::Write(STATUS_PROBE_REPLY.into()));
+                        }
+                        Effect::Changed { from, to } => {
+                            if let Some(listener) = &listener {
+                                listener(TerminalEvent::Activity {
+                                    id: drain_id.clone(),
+                                    from,
+                                    to,
+                                });
+                            }
+                        }
                     }
                 }
                 // Keep draining on disconnect so ConPTY can shut down without a blocked write.
@@ -304,6 +470,11 @@ impl Terminals {
                 }
                 current
             };
+            {
+                let mut shared = shared.lock().unwrap();
+                shared.broadcast(|| PaneEvent::Exit(code));
+                shared.subscribers.clear();
+            }
             if exited {
                 let mut message = vec![1];
                 message.extend(code.to_le_bytes());
@@ -330,7 +501,7 @@ pub fn powershell(system: &Path) -> (PathBuf, &'static str) {
     }
 }
 
-fn find_on_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_on_path(name: &str) -> Option<PathBuf> {
     env::split_paths(&env::var_os("PATH")?)
         .filter(|directory| directory.is_absolute())
         .map(|directory| directory.join(name))
@@ -427,7 +598,7 @@ fn answer_startup_queries(message: &mut Vec<u8>, input: &mpsc::Sender<Input>) ->
     answered
 }
 
-fn size(cols: u16, rows: u16) -> PtySize {
+pub(crate) fn pty_size(cols: u16, rows: u16) -> PtySize {
     PtySize {
         cols: cols.clamp(1, i16::MAX as u16),
         rows: rows.clamp(1, i16::MAX as u16),
@@ -455,7 +626,7 @@ pub async fn terminal_create(
                 directory,
                 system,
                 shell.unwrap_or_default(),
-                size(cols, rows),
+                pty_size(cols, rows),
                 output,
             )
             .map_err(|error| error.to_string())
@@ -471,7 +642,22 @@ pub fn terminal_write(state: State<'_, Workspace>, id: String, data: String) {
 
 #[tauri::command]
 pub fn terminal_resize(state: State<'_, Workspace>, id: String, cols: u16, rows: u16) {
-    state.terminals.input(&id, Input::Resize(size(cols, rows)));
+    let size = pty_size(cols, rows);
+    state.terminals.resize(
+        &id,
+        Owner::Desktop,
+        Size {
+            cols: size.cols,
+            rows: size.rows,
+        },
+    );
+}
+
+/// The desktop calls this on real user input in a pane, which takes the
+/// terminal back from a phone.
+#[tauri::command]
+pub fn terminal_claim(state: State<'_, Workspace>, id: String) {
+    state.terminals.claim(&id, Owner::Desktop);
 }
 
 #[tauri::command]

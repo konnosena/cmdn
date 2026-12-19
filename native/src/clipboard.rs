@@ -67,7 +67,7 @@ fn read() -> io::Result<ClipboardContent> {
         }
         Data::Nothing => return Ok(ClipboardContent::Empty),
     };
-    let path = save_png(&env::temp_dir().join("cmdn-clipboard"), &png)?;
+    let path = save_png(&image_directory(), &png)?;
     Ok(ClipboardContent::Image {
         path: path.to_string_lossy().into_owned(),
     })
@@ -326,17 +326,33 @@ fn encode_png(bitmap: &Bitmap) -> io::Result<Vec<u8>> {
     Ok(png)
 }
 
+/// Where pasted and uploaded images are saved for programs that take a path.
+pub fn image_directory() -> PathBuf {
+    env::temp_dir().join("cmdn-clipboard")
+}
+
 fn save_png(directory: &Path, png: &[u8]) -> io::Result<PathBuf> {
+    save_image(directory, "clipboard", "png", png)
+}
+
+/// Saves an image as `<prefix>-<local time>.<extension>` without overwriting,
+/// and removes images older than a day.
+pub fn save_image(
+    directory: &Path,
+    prefix: &str,
+    extension: &str,
+    bytes: &[u8],
+) -> io::Result<PathBuf> {
     fs::create_dir_all(directory)?;
     remove_stale_images(directory);
     let mut time: SYSTEMTIME = unsafe { mem::zeroed() };
     unsafe { GetLocalTime(&mut time) };
-    let stem = image_stem(&time);
+    let stem = image_stem(prefix, &time);
     for attempt in 1..100 {
         let name = if attempt == 1 {
-            format!("{stem}.png")
+            format!("{stem}.{extension}")
         } else {
-            format!("{stem}-{attempt}.png")
+            format!("{stem}-{attempt}.{extension}")
         };
         let path = directory.join(name);
         match fs::OpenOptions::new()
@@ -345,7 +361,7 @@ fn save_png(directory: &Path, png: &[u8]) -> io::Result<PathBuf> {
             .open(&path)
         {
             Ok(mut file) => {
-                io::Write::write_all(&mut file, png)?;
+                io::Write::write_all(&mut file, bytes)?;
                 return Ok(path);
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -354,13 +370,13 @@ fn save_png(directory: &Path, png: &[u8]) -> io::Result<PathBuf> {
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
-        "Could not name the clipboard image",
+        "Could not name the image",
     ))
 }
 
-fn image_stem(time: &SYSTEMTIME) -> String {
+fn image_stem(prefix: &str, time: &SYSTEMTIME) -> String {
     format!(
-        "clipboard-{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}",
+        "{prefix}-{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}",
         time.wYear,
         time.wMonth,
         time.wDay,
@@ -371,6 +387,9 @@ fn image_stem(time: &SYSTEMTIME) -> String {
     )
 }
 
+const IMAGE_PREFIXES: [&str; 2] = ["clipboard-", "remote-"];
+pub const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "gif", "webp", "heic"];
+
 fn remove_stale_images(directory: &Path) {
     let Ok(entries) = fs::read_dir(directory) else {
         return;
@@ -378,13 +397,20 @@ fn remove_stale_images(directory: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
+        let ours = IMAGE_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+            && name
+                .rsplit_once('.')
+                .is_some_and(|(_, extension)| IMAGE_EXTENSIONS.contains(&extension));
+        if !ours {
+            continue;
+        }
         let stale = entry
             .metadata()
             .and_then(|metadata| metadata.modified())
             .ok()
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age > STALE_AFTER);
-        if stale && name.starts_with("clipboard-") && name.ends_with(".png") {
+        if stale {
             let _ = fs::remove_file(entry.path());
         }
     }

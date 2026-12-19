@@ -1,0 +1,748 @@
+//! Lets a phone view and type into cmdn's terminals over the user's tailnet.
+//! Off by default: nothing listens until the user turns it on.
+
+mod assets;
+mod auth;
+mod push;
+mod server;
+mod tailscale;
+
+use std::{
+    collections::HashMap,
+    fs,
+    io::Write,
+    net::Ipv4Addr,
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use qrcode::{QrCode, render::svg};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tauri::State;
+use tokio::sync::{Notify, broadcast};
+
+use crate::{
+    Workspace,
+    terminal::{PaneActivity, Shell, TerminalEvent, Terminals},
+};
+use auth::{PairError, Pairing};
+use push::Vapid;
+use tailscale::{HTTPS_PORT, Node, Serve, TailscaleState};
+
+pub const PORT: u16 = 47823;
+const CONFIG_FILE: &str = "remote.json";
+/// The user is at the PC if it had input this recently, so no push is sent.
+const PUSH_IDLE: Duration = Duration::from_secs(60);
+const PUSH_INTERVAL: Duration = Duration::from_secs(10);
+const SEEN_INTERVAL: u64 = 60_000;
+
+pub type Emit = Arc<dyn Fn(&str, Value) + Send + Sync>;
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Config {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vapid: Option<String>,
+    #[serde(default)]
+    devices: Vec<Device>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Device {
+    id: String,
+    name: String,
+    token_hash: String,
+    created: u64,
+    last_seen: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    push_subscription: Option<Value>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteStatus {
+    enabled: bool,
+    running: bool,
+    url: Option<String>,
+    error: Option<String>,
+    tailscale: TailscaleState,
+    devices: Vec<DeviceStatus>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceStatus {
+    id: String,
+    name: String,
+    /// Milliseconds since the Unix epoch.
+    created: u64,
+    last_seen: u64,
+    push: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingCode {
+    code: String,
+    url: String,
+    qr_svg: String,
+    /// Milliseconds since the Unix epoch.
+    expires_at: u64,
+}
+
+#[derive(Clone)]
+enum Broadcast {
+    State(Arc<str>),
+    Revoked(String),
+    Shutdown,
+}
+
+struct Running {
+    generation: u64,
+    node: Node,
+    shutdown: Arc<Notify>,
+    serve: Serve,
+}
+
+impl Running {
+    fn url(&self) -> String {
+        format!("https://{}:{HTTPS_PORT}/", self.node.host)
+    }
+}
+
+struct Inner {
+    config: Config,
+    vapid: Option<Arc<Vapid>>,
+    running: Option<Running>,
+    generation: u64,
+    error: Option<String>,
+    tailscale: TailscaleState,
+    pairing: Option<Pairing>,
+    published: Value,
+    last_push: HashMap<String, Instant>,
+}
+
+pub struct Remote {
+    profile: PathBuf,
+    terminals: Terminals,
+    emit: Emit,
+    inner: Mutex<Inner>,
+    broadcast: broadcast::Sender<Broadcast>,
+    lifecycle: tokio::sync::Mutex<()>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_millis() as u64)
+}
+
+impl Remote {
+    pub fn new(profile: PathBuf, terminals: Terminals, emit: Emit) -> Arc<Self> {
+        let config = fs::read(profile.join(CONFIG_FILE))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Arc::new(Self {
+            profile,
+            terminals,
+            emit,
+            inner: Mutex::new(Inner {
+                config,
+                vapid: None,
+                running: None,
+                generation: 0,
+                error: None,
+                tailscale: TailscaleState::Stopped,
+                pairing: None,
+                published: json!({ "activeWorkspace": null, "workspaces": [] }),
+                last_push: HashMap::new(),
+            }),
+            broadcast: broadcast::channel(64).0,
+            lifecycle: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap()
+    }
+
+    fn save(&self, config: &Config) -> Result<(), String> {
+        let save = || -> Result<(), Box<dyn std::error::Error>> {
+            fs::create_dir_all(&self.profile)?;
+            let mut temporary = tempfile::NamedTempFile::new_in(&self.profile)?;
+            serde_json::to_writer_pretty(temporary.as_file_mut(), config)?;
+            temporary.flush()?;
+            temporary.persist(self.profile.join(CONFIG_FILE))?;
+            Ok(())
+        };
+        save().map_err(|error| format!("設定を保存できませんでした。\n{error}"))
+    }
+
+    pub fn status(&self) -> RemoteStatus {
+        let inner = self.lock();
+        RemoteStatus {
+            enabled: inner.config.enabled,
+            running: inner.running.is_some(),
+            url: inner.running.as_ref().map(Running::url),
+            error: inner.error.clone(),
+            tailscale: inner.tailscale,
+            devices: inner
+                .config
+                .devices
+                .iter()
+                .map(|device| DeviceStatus {
+                    id: device.id.clone(),
+                    name: device.name.clone(),
+                    created: device.created,
+                    last_seen: device.last_seen,
+                    push: device.push_subscription.is_some(),
+                })
+                .collect(),
+        }
+    }
+
+    fn notify_status(&self) {
+        if let Ok(status) = serde_json::to_value(self.status()) {
+            (self.emit)("remote-status", status);
+        }
+    }
+
+    /// The status, with Tailscale checked again while the feature is not running.
+    pub async fn refresh_status(&self) -> RemoteStatus {
+        if self.lock().running.is_none() {
+            let state = tokio::task::spawn_blocking(tailscale::probe)
+                .await
+                .map_or(TailscaleState::Stopped, |probe| {
+                    probe.map_or_else(|problem| problem.state, |_| TailscaleState::Running)
+                });
+            self.lock().tailscale = state;
+        }
+        self.status()
+    }
+
+    pub fn start_if_enabled(self: &Arc<Self>) {
+        if self.lock().config.enabled {
+            let remote = self.clone();
+            tauri::async_runtime::spawn(async move {
+                let _lifecycle = remote.lifecycle.lock().await;
+                remote.start().await;
+            });
+        }
+    }
+
+    pub async fn set_enabled(self: &Arc<Self>, enabled: bool) -> Result<RemoteStatus, String> {
+        let _lifecycle = self.lifecycle.lock().await;
+        {
+            let mut inner = self.lock();
+            inner.config.enabled = enabled;
+            self.save(&inner.config)?;
+            inner.error = None;
+        }
+        if enabled {
+            self.start().await;
+        } else {
+            self.stop();
+        }
+        self.notify_status();
+        Ok(self.status())
+    }
+
+    fn fail(&self, state: TailscaleState, message: String) {
+        {
+            let mut inner = self.lock();
+            inner.tailscale = state;
+            inner.error = Some(message);
+        }
+        self.notify_status();
+    }
+
+    /// Starts the server and `tailscale serve`. The caller holds `lifecycle`.
+    async fn start(self: &Arc<Self>) {
+        {
+            let inner = self.lock();
+            if !inner.config.enabled || inner.running.is_some() {
+                return;
+            }
+        }
+        let (cli, node) = match tokio::task::spawn_blocking(tailscale::probe).await {
+            Ok(Ok(found)) => found,
+            Ok(Err(problem)) => return self.fail(problem.state, problem.message),
+            Err(error) => return self.fail(TailscaleState::Stopped, error.to_string()),
+        };
+        let listener = match tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, PORT)).await {
+            Ok(listener) => listener,
+            Err(error) => {
+                let message = if error.kind() == std::io::ErrorKind::AddrInUse {
+                    format!("ポート {PORT} を別のプログラムが使用しています。")
+                } else {
+                    format!("ポート {PORT} で待ち受けできませんでした。\n{error}")
+                };
+                return self.fail(TailscaleState::Running, message);
+            }
+        };
+        let generation = {
+            let mut inner = self.lock();
+            inner.generation += 1;
+            inner.generation
+        };
+        let shutdown = Arc::new(Notify::new());
+        let router = server::router(self.clone(), &node);
+        let stopped = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async move { stopped.notified().await })
+                .await;
+        });
+
+        let remote = Arc::downgrade(self);
+        let serve = tokio::task::spawn_blocking(move || {
+            tailscale::serve(&cli, move |output| {
+                if let Some(remote) = remote.upgrade() {
+                    remote.serve_exited(generation, output);
+                }
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|serve| serve);
+        let serve = match serve {
+            Ok(serve) => serve,
+            Err(message) => {
+                shutdown.notify_one();
+                return self.fail(TailscaleState::Running, message);
+            }
+        };
+        {
+            let mut inner = self.lock();
+            inner.tailscale = TailscaleState::Running;
+            inner.error = None;
+            inner.running = Some(Running {
+                generation,
+                node,
+                shutdown,
+                serve,
+            });
+        }
+        self.notify_status();
+    }
+
+    fn halt(&self, running: Running) {
+        running.serve.stop();
+        running.shutdown.notify_one();
+        let _ = self.broadcast.send(Broadcast::Shutdown);
+    }
+
+    fn stop(&self) {
+        let running = {
+            let mut inner = self.lock();
+            inner.pairing = None;
+            inner.running.take()
+        };
+        if let Some(running) = running {
+            self.halt(running);
+        }
+    }
+
+    /// Stops serving when cmdn exits.
+    pub fn shutdown(&self) {
+        self.stop();
+    }
+
+    fn serve_exited(&self, generation: u64, output: String) {
+        let running = {
+            let mut inner = self.lock();
+            if inner
+                .running
+                .as_ref()
+                .is_none_or(|running| running.generation != generation)
+            {
+                return;
+            }
+            inner.pairing = None;
+            inner.error = Some(
+                format!("tailscale serve が終了しました。\n{output}")
+                    .trim()
+                    .to_string(),
+            );
+            inner.running.take()
+        };
+        if let Some(running) = running {
+            self.halt(running);
+        }
+        self.notify_status();
+    }
+
+    pub fn pairing_code(&self) -> Result<PairingCode, String> {
+        let mut inner = self.lock();
+        let Some(running) = &inner.running else {
+            return Err("スマホから操作が有効になっていません。".into());
+        };
+        let pairing = Pairing::new(Instant::now());
+        let url = format!("{}#pair={}", running.url(), pairing.code());
+        let qr_svg = qr_svg(&url)?;
+        let code = PairingCode {
+            code: pairing.code().into(),
+            url,
+            qr_svg,
+            expires_at: now_ms() + auth::CODE_LIFETIME.as_millis() as u64,
+        };
+        inner.pairing = Some(pairing);
+        Ok(code)
+    }
+
+    pub fn revoke(&self, id: &str) -> Result<RemoteStatus, String> {
+        {
+            let mut inner = self.lock();
+            inner.config.devices.retain(|device| device.id != id);
+            self.save(&inner.config)?;
+        }
+        let _ = self.broadcast.send(Broadcast::Revoked(id.into()));
+        self.notify_status();
+        Ok(self.status())
+    }
+
+    pub fn publish(&self, state: Value) {
+        let running = {
+            let mut inner = self.lock();
+            inner.published = state;
+            inner.running.is_some()
+        };
+        if running {
+            self.broadcast_state();
+        }
+    }
+
+    fn state_message(&self) -> Arc<str> {
+        let mut state = self.lock().published.clone();
+        overlay_activity(&mut state, &self.terminals.activities());
+        Arc::from(json!({ "type": "state", "state": state }).to_string())
+    }
+
+    fn broadcast_state(&self) {
+        if self.broadcast.receiver_count() > 0 {
+            let _ = self.broadcast.send(Broadcast::State(self.state_message()));
+        }
+    }
+
+    pub fn on_terminal_event(self: &Arc<Self>, event: TerminalEvent) {
+        match event {
+            TerminalEvent::Size { id, size, owner } => (self.emit)(
+                "terminal-size",
+                json!({ "id": id, "cols": size.cols, "rows": size.rows, "owner": owner }),
+            ),
+            TerminalEvent::Activity { id, from, to } => {
+                if self.lock().running.is_none() {
+                    return;
+                }
+                self.broadcast_state();
+                match (from, to) {
+                    (PaneActivity::Working, PaneActivity::Blocked) => {
+                        self.notify(&id, "blocked", "入力を待っています");
+                    }
+                    (PaneActivity::Working, PaneActivity::Ready) => {
+                        self.notify(&id, "done", "完了しました");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn vapid(&self, inner: &mut Inner) -> Arc<Vapid> {
+        if let Some(vapid) = &inner.vapid {
+            return vapid.clone();
+        }
+        let vapid = match inner.config.vapid.as_deref().and_then(Vapid::from_saved) {
+            Some(vapid) => vapid,
+            None => {
+                let vapid = Vapid::generate();
+                inner.config.vapid = Some(vapid.to_saved());
+                let _ = self.save(&inner.config);
+                vapid
+            }
+        };
+        let vapid = Arc::new(vapid);
+        inner.vapid = Some(vapid.clone());
+        vapid
+    }
+
+    fn vapid_public_key(&self) -> String {
+        let mut inner = self.lock();
+        self.vapid(&mut inner).public_key()
+    }
+
+    /// Sends a push notification to every subscribed phone, unless the user is
+    /// at the PC or this pane notified a moment ago.
+    fn notify(self: &Arc<Self>, pane: &str, kind: &str, body: &str) {
+        if push::idle_time() < PUSH_IDLE {
+            return;
+        }
+        let (vapid, subscriptions, payload) = {
+            let mut inner = self.lock();
+            let now = Instant::now();
+            if inner
+                .last_push
+                .get(pane)
+                .is_some_and(|last| now.duration_since(*last) < PUSH_INTERVAL)
+            {
+                return;
+            }
+            let subscriptions: Vec<(String, Value)> = inner
+                .config
+                .devices
+                .iter()
+                .filter_map(|device| Some((device.id.clone(), device.push_subscription.clone()?)))
+                .collect();
+            if subscriptions.is_empty() {
+                return;
+            }
+            inner.last_push.insert(pane.into(), now);
+            let title = pane_title(&inner.published, pane).unwrap_or_else(|| "cmdn".into());
+            let payload = json!({ "title": title, "body": body, "pane": pane, "kind": kind });
+            (self.vapid(&mut inner), subscriptions, payload.to_string())
+        };
+        let remote = self.clone();
+        thread::spawn(move || {
+            for (device, subscription) in subscriptions {
+                match push::send(&vapid, &subscription, payload.as_bytes()) {
+                    Ok(()) => {}
+                    Err(push::Failure::Gone) => remote.forget_subscription(&device, &subscription),
+                    Err(push::Failure::Other(error)) => eprintln!("Web Push failed: {error}"),
+                }
+            }
+        });
+    }
+
+    fn forget_subscription(&self, device: &str, subscription: &Value) {
+        {
+            let mut inner = self.lock();
+            let Some(device) = inner
+                .config
+                .devices
+                .iter_mut()
+                .find(|candidate| candidate.id == device)
+            else {
+                return;
+            };
+            if device.push_subscription.as_ref() != Some(subscription) {
+                return;
+            }
+            device.push_subscription = None;
+            let _ = self.save(&inner.config);
+        }
+        self.notify_status();
+    }
+
+    /// Returns the device that owns `token`.
+    fn authenticate(&self, token: &str) -> Option<String> {
+        let mut inner = self.lock();
+        let index = auth::find_token(
+            token,
+            inner
+                .config
+                .devices
+                .iter()
+                .map(|device| device.token_hash.as_str()),
+        )?;
+        let now = now_ms();
+        let device = &mut inner.config.devices[index];
+        let id = device.id.clone();
+        if now.saturating_sub(device.last_seen) >= SEEN_INTERVAL {
+            device.last_seen = now;
+            let _ = self.save(&inner.config);
+            drop(inner);
+            self.notify_status();
+        }
+        Some(id)
+    }
+
+    /// Registers a phone that knows the pairing code, and returns its token.
+    fn pair(&self, code: &str, name: &str) -> Result<(String, String, String), PairError> {
+        let (token, id, name) = {
+            let mut inner = self.lock();
+            auth::redeem(&mut inner.pairing, code, Instant::now())?;
+            let token = auth::new_token();
+            let id = auth::new_id();
+            let name: String = name.trim().chars().take(60).collect();
+            let name = if name.is_empty() {
+                "スマホ".to_string()
+            } else {
+                name
+            };
+            let now = now_ms();
+            inner.config.devices.push(Device {
+                id: id.clone(),
+                name: name.clone(),
+                token_hash: auth::hash_token(&token),
+                created: now,
+                last_seen: now,
+                push_subscription: None,
+            });
+            let _ = self.save(&inner.config);
+            (token, id, name)
+        };
+        self.notify_status();
+        Ok((token, id, name))
+    }
+
+    fn set_push(&self, device: &str, subscription: Option<Value>) {
+        {
+            let mut inner = self.lock();
+            let Some(entry) = inner
+                .config
+                .devices
+                .iter_mut()
+                .find(|candidate| candidate.id == device)
+            else {
+                return;
+            };
+            entry.push_subscription = subscription;
+            let _ = self.save(&inner.config);
+        }
+        self.notify_status();
+    }
+
+    fn open_tab(&self, workspace: &str, shell: Shell) -> Result<(), &'static str> {
+        let known = self.lock().published["workspaces"]
+            .as_array()
+            .is_some_and(|workspaces| {
+                workspaces
+                    .iter()
+                    .any(|candidate| candidate["path"].as_str() == Some(workspace))
+            });
+        if !known {
+            return Err("ワークスペースが見つかりません。");
+        }
+        (self.emit)(
+            "remote-open-tab",
+            json!({ "workspace": workspace, "shell": shell }),
+        );
+        Ok(())
+    }
+
+    fn start_pane(&self, pane: &str) -> Result<(), &'static str> {
+        if find_pane(&self.lock().published, pane).is_none() {
+            return Err("端末が見つかりません。");
+        }
+        (self.emit)("remote-start-pane", json!({ "pane": pane }));
+        Ok(())
+    }
+}
+
+fn panes_mut(state: &mut Value) -> impl Iterator<Item = &mut Value> {
+    state["workspaces"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .filter_map(|workspace| workspace["tabs"].as_array_mut())
+        .flatten()
+        .filter_map(|tab| tab["panes"].as_array_mut())
+        .flatten()
+}
+
+/// Rust tracks activity even while the desktop window is throttled, so its
+/// value replaces the renderer's.
+fn overlay_activity(state: &mut Value, activities: &HashMap<String, PaneActivity>) {
+    if !state.is_object() {
+        return;
+    }
+    for pane in panes_mut(state) {
+        let activity = pane["id"]
+            .as_str()
+            .and_then(|id| activities.get(id))
+            .copied()
+            .unwrap_or_default();
+        if let Some(pane) = pane.as_object_mut() {
+            pane.insert("activity".into(), activity.as_str().into());
+        }
+    }
+}
+
+/// Finds a pane and returns its workspace, tab and pane objects.
+fn find_pane<'a>(state: &'a Value, pane: &str) -> Option<(&'a Value, &'a Value, &'a Value)> {
+    state["workspaces"]
+        .as_array()?
+        .iter()
+        .find_map(|workspace| {
+            workspace["tabs"].as_array()?.iter().find_map(|tab| {
+                tab["panes"]
+                    .as_array()?
+                    .iter()
+                    .find(|candidate| candidate["id"].as_str() == Some(pane))
+                    .map(|found| (workspace, tab, found))
+            })
+        })
+}
+
+/// "<workspace name> · <tab name or pane label>"
+fn pane_title(state: &Value, pane: &str) -> Option<String> {
+    let (workspace, tab, pane) = find_pane(state, pane)?;
+    let workspace = workspace["name"].as_str().unwrap_or_default();
+    let tab = tab["name"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .or_else(|| pane["label"].as_str())
+        .unwrap_or_default();
+    Some(match (workspace.is_empty(), tab.is_empty()) {
+        (false, false) => format!("{workspace} · {tab}"),
+        (false, true) => workspace.into(),
+        _ => tab.into(),
+    })
+    .filter(|title| !title.is_empty())
+}
+
+fn qr_svg(text: &str) -> Result<String, String> {
+    let code = QrCode::new(text.as_bytes()).map_err(|error| error.to_string())?;
+    let image = code
+        .render::<svg::Color>()
+        .min_dimensions(220, 220)
+        .dark_color(svg::Color("#000000"))
+        .light_color(svg::Color("#ffffff"))
+        .build();
+    // The XML declaration is not wanted when the SVG is placed in HTML.
+    Ok(match image.find("<svg") {
+        Some(start) => image[start..].to_string(),
+        None => image,
+    })
+}
+
+#[tauri::command]
+pub async fn remote_status(workspace: State<'_, Workspace>) -> Result<RemoteStatus, String> {
+    Ok(workspace.remote.refresh_status().await)
+}
+
+#[tauri::command]
+pub async fn remote_set_enabled(
+    workspace: State<'_, Workspace>,
+    enabled: bool,
+) -> Result<RemoteStatus, String> {
+    workspace.remote.set_enabled(enabled).await
+}
+
+#[tauri::command]
+pub fn remote_pairing_code(workspace: State<'_, Workspace>) -> Result<PairingCode, String> {
+    workspace.remote.pairing_code()
+}
+
+#[tauri::command]
+pub fn remote_revoke_device(
+    workspace: State<'_, Workspace>,
+    id: String,
+) -> Result<RemoteStatus, String> {
+    workspace.remote.revoke(&id)
+}
+
+#[tauri::command]
+pub fn remote_publish(workspace: State<'_, Workspace>, state: Value) {
+    workspace.remote.publish(state);
+}
+
+#[cfg(test)]
+mod tests;
