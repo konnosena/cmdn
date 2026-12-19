@@ -58,6 +58,12 @@ export class TerminalPane {
     this.onUpdate = onUpdate;
     this.onActivity = onActivity;
     this.running = false;
+    // True once the shell session exists, so the phone can attach to it.
+    this.connected = false;
+    this.onRunningChange = undefined;
+    // While the phone owns the size, xterm follows the PTY instead of the window.
+    this.remoteOwned = false;
+    this.desktopSize = undefined;
     this.pasting = false;
     this.activity = '';
     this.hasProgramStatus = false;
@@ -87,7 +93,11 @@ export class TerminalPane {
     this.surface.className = 'pane-surface';
     this.host = document.createElement('div');
     this.host.className = 'terminal-host';
-    this.surface.append(this.host, this.createSearchBar());
+    const remoteSize = document.createElement('span');
+    remoteSize.className = 'pane-remote-size';
+    remoteSize.textContent = 'スマホのサイズ';
+    remoteSize.title = '入力するとこのPCのサイズに戻ります';
+    this.surface.append(this.host, this.createSearchBar(), remoteSize);
     this.element.append(this.surface, this.exitActions);
     this.element.addEventListener('focusin', onFocus);
     this.host.addEventListener('contextmenu', event => this.handleContextMenu(event), { capture: true });
@@ -181,7 +191,9 @@ export class TerminalPane {
   }
 
   insertPaths(paths) {
-    if (this.running && paths.length) window.cmdn.writeTerminal(this.id, formatDroppedPaths(paths, this.shell));
+    if (!this.running || !paths.length) return;
+    this.claim();
+    window.cmdn.writeTerminal(this.id, formatDroppedPaths(paths, this.shell));
   }
 
   applyAppearance(appearance) {
@@ -216,6 +228,14 @@ export class TerminalPane {
     this.terminal.onData(data => {
       if (this.running) window.cmdn.writeTerminal(this.id, data);
     });
+    // Only user input takes the size back; xterm's own replies also arrive through onData.
+    // onKey fires before the key's data, and capture runs before xterm's paste and IME handlers.
+    this.terminal.onKey(() => this.claim());
+    for (const type of ['paste', 'compositionend', 'input']) {
+      this.host.addEventListener(type, event => {
+        if (event.target === this.terminal.textarea && !(type === 'input' && event.isComposing)) this.claim();
+      }, { capture: true });
+    }
     this.terminal.parser.registerOscHandler(7501, data => this.handleProgramStatus(data));
     this.terminal.parser.registerOscHandler(9, data => this.handleProgress(data));
     this.terminal.parser.registerOscHandler(133, data => {
@@ -224,7 +244,7 @@ export class TerminalPane {
     });
     this.terminal.onTitleChange(title => this.handleTitleActivity(title));
     this.terminal.onResize(({ cols, rows }) => {
-      if (this.running) window.cmdn.resizeTerminal(this.id, cols, rows);
+      if (this.running && !this.remoteOwned) window.cmdn.resizeTerminal(this.id, cols, rows);
       this.onUpdate();
     });
     this.terminal.attachCustomKeyEventHandler(event => this.handleKey(event));
@@ -234,11 +254,8 @@ export class TerminalPane {
   }
 
   handleProgramStatus(data) {
-    if (this.running && data === '?') {
-      // Claude Code probes with a BEL-terminated query.
-      window.cmdn.writeTerminal(this.id, '\x1b]7501;?:states=idle,working,done,blocked,error\x07');
-      return true;
-    }
+    // The native side answers Claude Code's status probe, even while this window is hidden.
+    if (data === '?') return true;
     if (!this.running || data.length > 4096) return true;
     const fields = data.split(':');
     if (fields.some(field => field.startsWith('id=') && field.length > 3)) return true;
@@ -357,6 +374,7 @@ export class TerminalPane {
     // Finish one paste before starting another, so key repeat cannot pile up image saves.
     if (!this.running || this.pasting) return;
     this.pasting = true;
+    this.claim();
     void window.cmdn.pasteClipboard().then(content => {
       if (!this.running) return;
       // Files and images are pasted as paths, which programs like Claude Code read as attachments.
@@ -369,7 +387,56 @@ export class TerminalPane {
   }
 
   fit() {
-    if (this.host.clientWidth && this.host.clientHeight) this.fitAddon.fit();
+    if (!this.host.clientWidth || !this.host.clientHeight) return;
+    if (!this.remoteOwned) {
+      this.fitAddon.fit();
+      return;
+    }
+    // Keep the desktop size known, so taking the pane back resizes it only once.
+    const size = this.fitAddon.proposeDimensions();
+    if (!this.running || !(size?.cols > 0) || !(size?.rows > 0)) return;
+    if (size.cols === this.desktopSize?.cols && size.rows === this.desktopSize?.rows) return;
+    this.desktopSize = { cols: size.cols, rows: size.rows };
+    window.cmdn.resizeTerminal(this.id, size.cols, size.rows);
+  }
+
+  // Follows a PTY resize reported by the native side.
+  followSize(owner, cols, rows) {
+    if (owner === 'remote') {
+      if (!this.remoteOwned) {
+        this.remoteOwned = true;
+        this.desktopSize = { cols: this.terminal.cols, rows: this.terminal.rows };
+        this.element.classList.add('is-remote-sized');
+      }
+      if (cols !== this.terminal.cols || rows !== this.terminal.rows) this.terminal.resize(cols, rows);
+    } else if (this.remoteOwned) {
+      // Match the PTY first, in case the pane is hidden and cannot fit.
+      if (cols !== this.terminal.cols || rows !== this.terminal.rows) this.terminal.resize(cols, rows);
+      this.useDesktopSize();
+    }
+    // Desktop-owned resizes are echoes of this pane's own reports.
+  }
+
+  // Input on this PC takes the size back from the phone.
+  claim() {
+    if (!this.remoteOwned || !this.running) return;
+    // The claim is queued before the input that follows it.
+    void window.cmdn.claimTerminal(this.id);
+    this.useDesktopSize();
+  }
+
+  useDesktopSize() {
+    this.remoteOwned = false;
+    this.element.classList.remove('is-remote-sized');
+    this.fit();
+    // No resize event fires when the fitted size equals the phone's, so report it anyway.
+    if (this.running) window.cmdn.resizeTerminal(this.id, this.terminal.cols, this.terminal.rows);
+  }
+
+  setConnected(connected) {
+    if (this.connected === connected) return;
+    this.connected = connected;
+    this.onRunningChange?.();
   }
 
   focus() {
@@ -380,11 +447,16 @@ export class TerminalPane {
   async start() {
     this.terminal.reset();
     this.exitActions.hidden = true;
+    // A new session starts with the desktop size.
+    this.remoteOwned = false;
+    this.element.classList.remove('is-remote-sized');
+    this.setConnected(false);
     this.fit();
     this.running = true;
     this.status.textContent = '';
     try {
       await window.cmdn.createTerminal(this.id, this.workspace.path, this.terminal.cols, this.terminal.rows, this.shell);
+      if (this.running && !this.disposed) this.setConnected(true);
     } catch (error) {
       if (this.disposed) return;
       this.stop('起動できませんでした');
@@ -394,6 +466,7 @@ export class TerminalPane {
 
   stop(label) {
     this.running = false;
+    this.setConnected(false);
     this.clearActivity();
     this.status.textContent = label;
     this.exitActions.hidden = false;
@@ -402,6 +475,7 @@ export class TerminalPane {
   dispose() {
     this.disposed = true;
     this.running = false;
+    this.setConnected(false);
     this.clearActivity();
     this.observer?.disconnect();
     this.terminal.dispose();

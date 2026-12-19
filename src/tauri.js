@@ -97,12 +97,19 @@ function createTerminal(id, directory, cols, rows, shell) {
   return session.ready;
 }
 
+// Resolves to true once the command ran, in order with the other input of the session.
 function terminalInput(id, command, args) {
   const session = sessions.get(id);
-  if (!session) return;
-  session.input = session.input.then(() => {
-    if (sessions.get(id) === session) return call(command, { id, ...args });
-  }).catch(console.error);
+  if (!session) return Promise.resolve(false);
+  session.input = session.input.then(async () => {
+    if (sessions.get(id) !== session) return false;
+    await call(command, { id, ...args });
+    return true;
+  }).catch(error => {
+    console.error(error);
+    return false;
+  });
+  return session.input;
 }
 
 window.cmdn = {
@@ -141,10 +148,28 @@ window.cmdn = {
   onRefreshFolders: callback => subscribe('refresh-folders', callback),
   onTerminalAppearance: callback => subscribe('terminal-appearance', callback),
   onShutdownStatus: callback => subscribe('shutdown-status', callback),
+  onRemoteSettings: callback => subscribe('remote-settings', callback),
+  onRemoteStatus: callback => subscribe('remote-status', callback),
+  onRemoteOpenTab: callback => subscribe('remote-open-tab', ({ workspace, shell } = {}) => {
+    if (typeof workspace === 'string' && shells.includes(shell)) callback(workspace, shell);
+  }),
+  onRemoteStartPane: callback => subscribe('remote-start-pane', ({ pane } = {}) => {
+    if (typeof pane === 'string') callback(pane);
+  }),
+  onTerminalSize: callback => subscribe('terminal-size', ({ id, cols, rows, owner } = {}) => {
+    if (typeof id === 'string' && Number.isSafeInteger(cols) && Number.isSafeInteger(rows) && cols > 0 && rows > 0
+      && (owner === 'desktop' || owner === 'remote')) callback(id, cols, rows, owner);
+  }),
+  remoteStatus: () => call('remote_status'),
+  setRemoteEnabled: enabled => call('remote_set_enabled', { enabled }),
+  remotePairingCode: () => call('remote_pairing_code'),
+  revokeRemoteDevice: id => call('remote_revoke_device', { id }),
+  publishRemote: state => send('remote_publish', { state }),
   saveWorkspaces: snapshot => send('save_workspaces', { snapshot, revision: ++revision }),
   createTerminal,
-  writeTerminal: (id, data) => terminalInput(id, 'terminal_write', { data }),
-  resizeTerminal: (id, cols, rows) => terminalInput(id, 'terminal_resize', { cols, rows }),
+  writeTerminal: (id, data) => void terminalInput(id, 'terminal_write', { data }),
+  resizeTerminal: (id, cols, rows) => void terminalInput(id, 'terminal_resize', { cols, rows }),
+  claimTerminal: id => terminalInput(id, 'terminal_claim', {}),
   closeTerminal(id) {
     const session = sessions.get(id);
     sessions.delete(id);

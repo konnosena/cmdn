@@ -89,6 +89,36 @@
       </div>
     </form>
   </dialog>
+  <dialog id="remote-settings" aria-labelledby="remote-settings-title">
+    <div class="remote-header">
+      <h2 id="remote-settings-title">スマホから操作</h2>
+      <input id="remote-enabled" class="switch" type="checkbox" role="switch" aria-labelledby="remote-settings-title">
+    </div>
+    <p id="remote-state" class="remote-state" role="status" hidden></p>
+    <p id="remote-error" class="remote-error" role="alert" hidden></p>
+    <div id="remote-url-row" class="remote-url" hidden>
+      <input id="remote-url" readonly aria-label="URL" spellcheck="false">
+      <button id="remote-copy-url" class="toolbar-button" type="button">URLをコピー</button>
+    </div>
+    <div id="remote-pairing" class="remote-pairing" hidden>
+      <button id="remote-pair" class="toolbar-button" type="button">ペアリングコードを表示</button>
+      <div id="remote-code-view" class="remote-code-view" hidden>
+        <img id="remote-qr" class="remote-qr" alt="ペアリング用のQRコード" width="168" height="168">
+        <div class="remote-code-details">
+          <span id="remote-code" class="remote-code"></span>
+          <span id="remote-expiry" class="remote-expiry" aria-live="off"></span>
+        </div>
+      </div>
+    </div>
+    <div id="remote-devices-section" class="remote-devices" hidden>
+      <h3 id="remote-devices-title">登録した端末</h3>
+      <ul id="remote-devices" aria-labelledby="remote-devices-title"></ul>
+    </div>
+    <p class="remote-note">PCとスマホの両方にTailscaleが必要です</p>
+    <div class="appearance-actions">
+      <button id="close-remote-settings" class="toolbar-button" type="button">閉じる</button>
+    </div>
+  </dialog>
   <script defer src="renderer.js"></script>
 </body>
 </html>

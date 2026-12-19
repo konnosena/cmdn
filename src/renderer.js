@@ -21,6 +21,8 @@ const closePaneButton = get('close-pane');
 const newTabSplit = get('new-tab-split');
 const newTabMenu = get('new-tab-menu');
 const newTabMenuButton = get('new-tab-menu-button');
+const remoteDialog = get('remote-settings');
+const remoteSwitch = get('remote-enabled');
 const workspaces = new Map();
 const terminals = new Map();
 let current;
@@ -35,6 +37,12 @@ let importing = false;
 let refreshing = false;
 // The shells in the new-tab menu, in the order of their Ctrl+Shift+number keys.
 let newTabEntries = [];
+let publishTimer;
+let remoteStatus;
+let remoteBusy = false;
+let remoteSwitchTarget;
+let remoteActionError;
+let pairing;
 
 const tree = new FolderTree(get('folder-tree'), showError);
 
@@ -65,6 +73,149 @@ function openTerminalAppearance() {
     appearanceForm.elements.namedItem(name).value = value ?? '';
   }
   appearanceDialog.showModal();
+}
+
+const tailscaleMessages = {
+  missing: 'Tailscaleが見つかりません',
+  stopped: 'Tailscaleが停止しています',
+  nohttps: 'TailscaleのHTTPS証明書が有効になっていません',
+};
+const remoteTimeFormat = new Intl.DateTimeFormat('ja-JP', { dateStyle: 'short', timeStyle: 'short' });
+
+// Accepts epoch milliseconds, epoch seconds or an ISO string.
+function remoteTime(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value >= 1e12 ? value : value * 1000;
+  if (typeof value === 'string' && value) {
+    const time = /^\d+$/.test(value) ? remoteTime(Number(value)) : Date.parse(value);
+    return Number.isNaN(time) ? undefined : time;
+  }
+  return undefined;
+}
+
+function formatRemoteTime(value) {
+  const time = remoteTime(value);
+  return time === undefined ? '' : remoteTimeFormat.format(time);
+}
+
+function remoteDevices() {
+  return Array.isArray(remoteStatus?.devices) ? remoteStatus.devices.filter(device => typeof device?.id === 'string') : [];
+}
+
+function clearPairing() {
+  clearInterval(pairing?.timer);
+  pairing = undefined;
+  get('remote-qr').removeAttribute('src');
+}
+
+function renderPairingCountdown() {
+  if (!pairing) return;
+  const left = Math.ceil((pairing.expiresAt - Date.now()) / 1000);
+  if (left <= 0) {
+    clearPairing();
+    renderRemote();
+    return;
+  }
+  get('remote-expiry').textContent = `残り ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
+}
+
+function deviceRow(device) {
+  const row = document.createElement('li');
+  row.className = 'remote-device';
+  const details = document.createElement('span');
+  details.className = 'remote-device-details';
+  const name = document.createElement('span');
+  name.className = 'remote-device-name truncate';
+  name.textContent = device.name || '名前のない端末';
+  const meta = document.createElement('span');
+  meta.className = 'remote-device-meta truncate';
+  const lastSeen = formatRemoteTime(device.lastSeen);
+  const created = formatRemoteTime(device.created);
+  meta.textContent = [lastSeen ? `最終接続 ${lastSeen}` : created ? `登録 ${created}` : '', device.push ? '通知オン' : '']
+    .filter(Boolean).join('　·　');
+  details.append(name, meta);
+  const remove = document.createElement('button');
+  remove.className = 'toolbar-button';
+  remove.type = 'button';
+  remove.textContent = '削除';
+  remove.setAttribute('aria-label', `${name.textContent}を削除`);
+  remove.disabled = remoteBusy;
+  remove.addEventListener('click', () => void remoteAction(() => api.revokeRemoteDevice(device.id)));
+  row.append(details, remove);
+  return row;
+}
+
+function renderRemote() {
+  if (!remoteDialog.open) return;
+  const status = remoteStatus || {};
+  const devices = remoteDevices();
+  // A pairing code is single use, so a new device ends it.
+  if (pairing && (!status.running || devices.some(device => !pairing.devices.has(device.id)))) clearPairing();
+
+  remoteSwitch.checked = remoteSwitchTarget ?? Boolean(status.enabled);
+  remoteSwitch.disabled = remoteBusy;
+  const starting = Boolean(status.enabled && !status.running);
+  const state = get('remote-state');
+  state.hidden = !starting;
+  state.textContent = !starting ? '' : status.error ? '停止中' : tailscaleMessages[status.tailscale] || '開始しています…';
+  const error = get('remote-error');
+  error.textContent = remoteActionError || (typeof status.error === 'string' ? status.error : '');
+  error.hidden = !error.textContent;
+
+  const url = status.running && typeof status.url === 'string' ? status.url : '';
+  get('remote-url-row').hidden = !url;
+  get('remote-url').value = url;
+
+  get('remote-pairing').hidden = !status.running;
+  get('remote-pair').hidden = Boolean(pairing);
+  get('remote-pair').disabled = remoteBusy;
+  get('remote-code-view').hidden = !pairing;
+  get('remote-code').textContent = pairing?.code ?? '';
+  renderPairingCountdown();
+
+  get('remote-devices-section').hidden = !devices.length;
+  get('remote-devices').replaceChildren(...devices.map(deviceRow));
+}
+
+// Runs one native call; its error goes to the dialog instead of being thrown.
+async function remoteAction(action) {
+  if (remoteBusy) return;
+  remoteBusy = true;
+  remoteActionError = undefined;
+  renderRemote();
+  try {
+    const status = await action();
+    if (status && typeof status === 'object') remoteStatus = status;
+  } catch (error) {
+    remoteActionError = error.message || String(error);
+  } finally {
+    remoteBusy = false;
+    remoteSwitchTarget = undefined;
+    renderRemote();
+  }
+}
+
+function openRemoteSettings() {
+  if (remoteDialog.open) return;
+  remoteActionError = undefined;
+  remoteDialog.showModal();
+  void remoteAction(() => api.remoteStatus());
+}
+
+async function showPairingCode() {
+  await remoteAction(async () => {
+    const result = await api.remotePairingCode();
+    if (typeof result?.code !== 'string' || typeof result.qrSvg !== 'string') {
+      throw new Error('ペアリングコードを表示できませんでした。');
+    }
+    clearPairing();
+    pairing = {
+      code: result.code,
+      expiresAt: remoteTime(result.expiresAt) ?? Date.now() + 5 * 60_000,
+      devices: new Set(remoteDevices().map(device => device.id)),
+    };
+    pairing.timer = setInterval(renderPairingCountdown, 1000);
+    get('remote-qr').src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(result.qrSvg)}`;
+  });
 }
 
 function newTabMenuItems() {
@@ -374,16 +525,30 @@ function renameTab(tab) {
   input.select();
 }
 
+// Starts the tab's shells. A hidden tab is laid out invisibly, so they start at the window's size.
+function mountTab(tab) {
+  if (tab.mounted) return;
+  tab.mounted = true;
+  const { layoutElement } = tab;
+  const hidden = layoutElement.hidden;
+  if (hidden) {
+    layoutElement.classList.add('is-background');
+    layoutElement.hidden = false;
+  }
+  for (const pane of tab.panes) pane.mount();
+  if (hidden) {
+    layoutElement.hidden = true;
+    layoutElement.classList.remove('is-background');
+  }
+}
+
 function activateTab(tab, focus = true) {
   const workspace = tab.workspace;
   if (workspace.activeTab) workspace.activeTab.layoutElement.hidden = true;
   workspace.activeTab = tab;
   tab.layoutElement.hidden = false;
   renderTabs(workspace);
-  if (!tab.mounted) {
-    tab.mounted = true;
-    for (const pane of tab.panes) pane.mount();
-  }
+  mountTab(tab);
   if (focus) tab.activePane?.focus();
   updateStatus();
   saveWorkspaceLayout();
@@ -505,7 +670,48 @@ function serializeLayout(node) {
   };
 }
 
+function paneOrder(node) {
+  if (!node) return [];
+  if (node instanceof TerminalPane) return [node];
+  return [...paneOrder(node.first), ...paneOrder(node.second)];
+}
+
+function remoteState() {
+  return {
+    activeWorkspace: current?.path ?? null,
+    workspaces: [...workspaces.values()].map(workspace => ({
+      path: workspace.path,
+      name: workspace.name,
+      tabs: workspace.tabs.map(tab => ({
+        key: String(tab.number),
+        number: tab.number,
+        name: tab.name || '',
+        active: workspace.activeTab === tab,
+        panes: paneOrder(tab.root).map(pane => ({
+          id: pane.id,
+          number: pane.number,
+          shell: pane.shell,
+          label: pane.label,
+          activity: pane.activity,
+          running: pane.running && pane.connected,
+        })),
+      })),
+    })),
+  };
+}
+
+// A plain timer, because animation frames stop while the window is hidden in the tray.
+function schedulePublish() {
+  if (publishTimer) return;
+  publishTimer = setTimeout(() => {
+    publishTimer = undefined;
+    api.publishRemote(remoteState());
+  }, 150);
+}
+
+// Every layout change also changes what the phone lists.
 function saveWorkspaceLayout() {
+  schedulePublish();
   if (restoring) return;
   const folders = [...workspaces.values()].map(workspace => ({
     path: workspace.path,
@@ -690,8 +896,10 @@ function createPane(tab, number = tab.nextPane, shell = 'cmd') {
     () => setActivePane(tab, pane),
     updateStatus, () => updateActivity(tab),
     resolveTerminalAppearance(windowsAppearance, appearancePreferences), shell);
+  pane.onRunningChange = schedulePublish;
   terminals.set(pane.id, pane);
   tab.panes.add(pane);
+  schedulePublish();
   return pane;
 }
 
@@ -731,7 +939,7 @@ function restoreTabs(workspace, saved) {
   setTabCount(workspace);
 }
 
-function openTab(workspace, preset, shell = 'cmd') {
+function openTab(workspace, preset, shell = 'cmd', focus = true) {
   const tab = createTab(workspace);
   const count = { single: 1, right: 2, bottom: 2, grid: 4 }[preset];
   const [first, second, third, fourth] = Array.from({ length: count }, () => createPane(tab, undefined, shell));
@@ -750,7 +958,14 @@ function openTab(workspace, preset, shell = 'cmd') {
   redrawLayout(tab);
   setActivePane(tab, first);
   setTabCount(workspace);
-  activateTab(tab);
+  if (workspace === current) {
+    activateTab(tab, focus);
+  } else {
+    // Opened from the phone in a workspace that is not shown.
+    workspace.activeTab = tab;
+    mountTab(tab);
+    saveWorkspaceLayout();
+  }
 }
 
 function addPane(tab, direction) {
@@ -768,6 +983,7 @@ function disposePane(tab, pane) {
   terminals.delete(pane.id);
   tab.panes.delete(pane);
   pane.dispose();
+  schedulePublish();
 }
 
 function closeActivePane(tab) {
@@ -951,6 +1167,27 @@ api.onCloseTab(id => {
 });
 api.onTerminalData((id, data) => terminals.get(id)?.terminal.write(data));
 api.onTerminalExit((id, code) => terminals.get(id)?.stop(`終了 (${code})`));
+api.onTerminalSize((id, cols, rows, owner) => terminals.get(id)?.followSize(owner, cols, rows));
+api.onRemoteOpenTab((path, shell) => void initialized.then(() => {
+  const workspace = workspaces.get(folderKey(path));
+  if (!workspace || !newTabEntries.some(entry => entry.shell === shell && !entry.elevated)) return;
+  openTab(workspace, 'single', shell, false);
+}));
+api.onRemoteStartPane(id => void initialized.then(() => {
+  const pane = terminals.get(id);
+  const tab = pane && [...workspaces.values()].flatMap(workspace => workspace.tabs).find(tab => tab.panes.has(pane));
+  if (!tab) return;
+  if (!tab.mounted) mountTab(tab);
+  else if (!pane.running && !pane.disposed) void pane.start();
+}));
+api.onRemoteSettings(() => void initialized.then(openRemoteSettings));
+api.onRemoteStatus(status => {
+  if (!status || typeof status !== 'object') return;
+  remoteStatus = status;
+  // The native side may have dropped earlier trees while it was off.
+  schedulePublish();
+  renderRemote();
+});
 
 get('address-form').addEventListener('submit', event => {
   event.preventDefault();
@@ -963,6 +1200,22 @@ explorerToggle.addEventListener('click', () => {
 });
 get('app-menu').addEventListener('click', api.showAppMenu);
 get('cancel-terminal-appearance').addEventListener('click', () => appearanceDialog.close());
+get('close-remote-settings').addEventListener('click', () => remoteDialog.close());
+remoteDialog.addEventListener('close', () => {
+  clearPairing();
+  remoteActionError = undefined;
+});
+remoteSwitch.addEventListener('change', () => {
+  const enabled = remoteSwitch.checked;
+  remoteSwitchTarget = enabled;
+  if (!enabled) clearPairing();
+  void remoteAction(() => api.setRemoteEnabled(enabled)).then(schedulePublish);
+});
+get('remote-pair').addEventListener('click', () => void showPairingCode());
+get('remote-copy-url').addEventListener('click', () => {
+  const url = get('remote-url').value;
+  if (url) api.writeClipboard(url);
+});
 appearanceForm.addEventListener('submit', event => {
   event.preventDefault();
   const fields = appearanceForm.elements;
