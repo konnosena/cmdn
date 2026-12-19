@@ -307,6 +307,7 @@ function newTabMenuItem(glyph, label, shortcut, keys, run, elevated = false) {
   keyText.setAttribute('aria-hidden', 'true');
   keyText.textContent = shortcut;
   let leading = mark;
+  const trailing = [];
   if (elevated) {
     leading = document.createElement('span');
     leading.className = 'new-tab-menu-icon-wrap';
@@ -314,8 +315,12 @@ function newTabMenuItem(glyph, label, shortcut, keys, run, elevated = false) {
     badge.classList.add('new-tab-menu-badge');
     leading.append(mark, badge);
     item.title = '別ウィンドウで開きます';
+    item.setAttribute('aria-label', `${label}（別ウィンドウ）`);
+    const out = icon('externalLink');
+    out.classList.add('new-tab-menu-external');
+    trailing.push(out);
   }
-  item.append(leading, name, keyText);
+  item.append(leading, name, ...trailing, keyText);
   item.addEventListener('click', run);
   item.addEventListener('pointermove', () => {
     if (document.activeElement !== item) item.focus();
