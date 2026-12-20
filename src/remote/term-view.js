@@ -13,6 +13,11 @@ const naturalFont = 13;
 const minFont = 7;
 const maxFont = 16;
 
+// Touch scrolling.
+const flingStop = 0.02; // px/ms: a fling this slow eases onto its line
+const tailPx = 1.5; // px left for that ease, which then takes 2 * 1.5 / 0.02 = 150 ms from the fling's own speed
+const settleMs = 150; // an ease onto the nearest line from rest
+
 const monoFonts = "ui-monospace, Menlo, 'SF Mono', 'Cascadia Mono', 'Roboto Mono', 'Noto Sans Mono'";
 const textFamily = `${monoFonts}, monospace`;
 // The bundled symbols (style.css) only fill the gaps of the monospace fonts.
@@ -54,8 +59,17 @@ export class TerminalView {
     this.ringTimer = 0;
     this.lastUserEvent = -Infinity;
     this.natural = null;
-    this.flingFrame = 0;
+    this.motionFrame = 0;
     this.flingV = 0;
+    this.awaitRender = false;
+    // Touch scrolling keeps a fractional position in px. xterm shows the nearest whole line and
+    // .xterm-screen is shifted by the rest, so the text follows the finger pixel by pixel.
+    this.scrollPos = 0;
+    this.scrollLine = 0; // the line last asked of xterm
+    this.drawnLine = 0; // the line xterm last drew
+    this.cell = 0;
+    this.shift = 0;
+    this.screenSize = '';
 
     this.element = document.createElement('div');
     this.element.className = 'term-scroll';
@@ -117,6 +131,7 @@ export class TerminalView {
       new ResizeObserver(() => this.handleContainerResize()).observe(this.element);
       this.installTouchScroll();
     }
+    this.snapScroll();
     this.handleContainerResize();
   }
 
@@ -130,8 +145,8 @@ export class TerminalView {
   // Called on {type:"attached"}: the next binary frame is the ring replay.
   reset(cols, rows) {
     clearTimeout(this.ringTimer);
-    this.stopFling();
     this.terminal.reset();
+    this.snapScroll();
     this.setSize(cols, rows);
     this.replaying = true;
     this.expectRing = true;
@@ -145,10 +160,10 @@ export class TerminalView {
   // Forget everything on screen, e.g. when the app locks.
   clear() {
     clearTimeout(this.ringTimer);
-    this.stopFling();
     this.expectRing = false;
     this.replaying = false;
     this.terminal.reset();
+    this.snapScroll();
   }
 
   write(bytes) {
@@ -218,6 +233,12 @@ export class TerminalView {
     const screenWidth = this.screen.offsetWidth;
     const screenHeight = this.screen.offsetHeight;
     if (!screenWidth) return;
+    // Another font or grid moves every line: measure the rows again and drop any sub-line shift.
+    if (`${screenWidth}x${screenHeight}` !== this.screenSize) {
+      this.screenSize = `${screenWidth}x${screenHeight}`;
+      this.cell = 0;
+      this.snapScroll();
+    }
     this.host.style.width = `${screenWidth}px`;
     this.host.style.height = `${screenHeight}px`;
     const { width } = this.available();
@@ -246,53 +267,81 @@ export class TerminalView {
     let startX = 0;
     let startY = 0;
     let lastY = 0;
-    let carry = 0;
+    let touching = false;
     let vertical = null;
     let samples = []; // recent {t, y} of the drag, for the release velocity
     let caught = 0; // velocity (px/ms) of the fling this touch stopped
-    let tapStop = false; // this touch started by stopping a fling
-    const scrollBy = px => {
-      const cell = this.screen.offsetHeight / this.terminal.rows || 14;
-      carry += px;
-      const lines = Math.trunc(carry / cell);
-      if (lines) {
-        carry -= lines * cell;
-        this.terminal.scrollLines(lines);
-      }
+    let tapStop = false; // this touch started by stopping a fling or an ease
+    // An ease-out step over distance px: from speed v (px/ms), so a fling's tail has no jolt, or from rest in settleMs.
+    const ease = (distance, v = 0) => {
+      const duration = v * distance > 0 ? Math.min(1000, (2 * distance) / v) : settleMs;
+      let t = 0;
+      let done = 0;
+      return dt => {
+        t = Math.min(duration, t + dt);
+        const part = 1 - (1 - t / duration) ** 2;
+        this.scrollTo(this.scrollPos + (part - done) * distance);
+        done = part;
+        if (t < duration) return true;
+        const cell = this.cellHeight();
+        this.scrollTo(Math.round(this.scrollPos / cell) * cell);
+        return false;
+      };
+    };
+    const settle = from => {
+      const cell = this.cellHeight();
+      const distance = Math.round(this.scrollPos / cell) * cell - this.scrollPos;
+      if (distance) this.animate(from, ease(distance));
     };
     const fling = (v, from) => {
-      let prev = from; // event.timeStamp and rAF timestamps share one clock
-      const step = now => {
-        const dt = Math.min(50, Math.max(0, now - prev));
-        prev = now;
-        const buffer = this.terminal.buffer.active;
-        scrollBy(v * dt);
-        v *= Math.exp(-dt / 500); // iOS deceleration 0.998/ms: -1/ln(0.998) is about 500 ms
-        const atEdge = v < 0 ? buffer.viewportY === 0 : buffer.viewportY >= buffer.baseY;
-        if (Math.abs(v) < 0.02 || atEdge || !this.element.isConnected) {
-          this.stopFling();
-          return;
+      const cell = this.cellHeight();
+      // Aim the decay so that its tail ends on a line; this changes v by at most half a line per 500 ms.
+      const sign = Math.sign(v);
+      const land = Math.round((this.scrollPos + sign * ((Math.abs(v) - flingStop) * 500 + tailPx)) / cell) * cell;
+      if (land >= 0 && land <= this.terminal.buffer.active.baseY * cell) {
+        v = sign * ((Math.abs(land - this.scrollPos) - tailPx) / 500 + flingStop);
+      }
+      let tail = null;
+      this.animate(from, dt => {
+        if (tail) return tail(dt);
+        const decay = Math.exp(-dt / 500);
+        this.scrollTo(this.scrollPos + v * 500 * (1 - decay)); // the decay's exact distance over dt
+        v *= decay; // iOS deceleration 0.998/ms: -1/ln(0.998) is about 500 ms
+        const cell = this.cellHeight();
+        const atEdge = v < 0 ? this.scrollPos <= 0 : this.scrollPos >= this.terminal.buffer.active.baseY * cell;
+        if (atEdge) return false;
+        if (Math.abs(v) < flingStop) {
+          // Finish on the next line ahead, carrying on at the fling's own speed.
+          const next = (v > 0 ? Math.ceil(this.scrollPos / cell) : Math.floor(this.scrollPos / cell)) * cell;
+          tail = ease(next - this.scrollPos, v);
+          v = 0;
         }
         this.flingV = v;
-        this.flingFrame = requestAnimationFrame(step);
-      };
+        return true;
+      });
       this.flingV = v;
-      this.flingFrame = requestAnimationFrame(step);
     };
     surface.addEventListener('touchstart', event => {
+      touching = true;
       if (event.touches.length !== 1) {
-        this.stopFling();
+        // A second finger stops a glide; a drag carries on once it lifts.
+        this.stopMotion();
+        if (!vertical) settle(event.timeStamp);
         caught = 0;
         tapStop = false;
         samples = [];
         return;
       }
       caught = this.flingV;
-      tapStop = this.flingFrame !== 0;
-      this.stopFling();
+      tapStop = this.motionFrame !== 0;
+      this.stopMotion();
+      // A caught glide stays where it is, even between two lines.
+      if (!tapStop) {
+        this.cell = 0;
+        this.snapScroll();
+      }
       startX = event.touches[0].clientX;
       startY = lastY = event.touches[0].clientY;
-      carry = 0;
       vertical = null;
       samples = [];
     }, { passive: true });
@@ -302,41 +351,153 @@ export class TerminalView {
       if (vertical === null) {
         if (Math.abs(clientY - startY) < 6 && Math.abs(clientX - startX) < 6) return;
         vertical = Math.abs(clientY - startY) > Math.abs(clientX - startX);
+        if (vertical) this.stopMotion();
       }
       if (!vertical) return;
       event.preventDefault();
       samples.push({ t: event.timeStamp, y: clientY });
       while (samples[0].t < event.timeStamp - 100) samples.shift();
-      scrollBy(lastY - clientY);
+      this.scrollTo(this.scrollPos + lastY - clientY);
       lastY = clientY;
     }, { passive: false });
-    const release = event => {
+    const release = (event, cancelled) => {
       if (event.touches.length) return;
-      if (vertical) {
+      touching = false;
+      let v = 0;
+      if (vertical && !cancelled) {
         const first = samples[0];
         const last = samples[samples.length - 1];
         // A finger held still before lifting does not fling.
-        let v = last && first !== last && event.timeStamp - last.t <= 50 ? (first.y - last.y) / (last.t - first.t) : 0;
+        v = last && first !== last && event.timeStamp - last.t <= 50 ? (first.y - last.y) / (last.t - first.t) : 0;
         if (Math.abs(v) < 0.1) v = 0;
         else if (v * caught > 0) v += caught; // repeated flicks in one direction speed up
-        if (v) fling(v, event.timeStamp);
-      } else if (tapStop) {
+      } else if (!vertical && tapStop && !cancelled) {
         // The tap only caught the fling; it must not focus the terminal and raise the keyboard.
         event.preventDefault();
       }
+      // Whatever ends the touch, the screen comes to rest on a whole line.
+      if (v) fling(v, event.timeStamp);
+      else if (!this.motionFrame) settle(event.timeStamp);
       vertical = null;
       tapStop = false;
       caught = 0;
       samples = [];
     };
-    surface.addEventListener('touchend', release, { passive: false });
-    surface.addEventListener('touchcancel', release, { passive: false });
+    surface.addEventListener('touchend', event => release(event, false), { passive: false });
+    surface.addEventListener('touchcancel', event => release(event, true), { passive: false });
+
+    // xterm draws a scroll in its next animation frame; the shift is measured against what it drew.
+    this.terminal.onRender(() => {
+      const y = this.terminal.buffer.active.viewportY;
+      this.drawnLine = y;
+      if (!touching && !this.motionFrame) {
+        // At rest the screen sits on xterm's own line.
+        this.scrollLine = y;
+        this.scrollPos = y * this.cell;
+      }
+      this.applyShift();
+      if (this.motionFrame && this.awaitRender) {
+        // xterm drew after our step: queue its next frame now, behind our next one (see animate).
+        this.awaitRender = false;
+        this.terminal.refresh(0, 0);
+      }
+    });
+    this.terminal.onScroll(y => {
+      if (y === this.scrollLine) return;
+      if ((touching || this.motionFrame) && y < this.terminal.buffer.active.baseY) {
+        // A full scrollback dropped its oldest lines and xterm moved up to keep the same text: follow it.
+        const lines = y - this.scrollLine;
+        this.scrollLine = y;
+        this.drawnLine += lines;
+        this.scrollPos += lines * this.cell;
+        return;
+      }
+      // Output at the bottom, typing, scrollToBottom: someone else scrolled.
+      this.snapScroll();
+    });
+    this.terminal.buffer.onBufferChange(() => this.snapScroll());
+    // Animation frames stop in the background; a glide must not resume later with its old speed.
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) this.snapScroll();
+    });
   }
 
-  stopFling() {
-    cancelAnimationFrame(this.flingFrame);
-    this.flingFrame = 0;
+  // The height of one row as laid out, so a whole-line scroll and the shift cancel exactly.
+  cellHeight() {
+    if (!this.cell) {
+      const row = this.screen.querySelector('.xterm-rows > div');
+      this.cell = row?.getBoundingClientRect().height || this.screen.offsetHeight / this.terminal.rows;
+    }
+    return this.cell || 14;
+  }
+
+  // xterm scrolls to the nearest whole line (its viewport rounds to rows); the shift shows the rest.
+  scrollTo(px) {
+    const buffer = this.terminal.buffer.active;
+    const cell = this.cellHeight();
+    this.scrollPos = Math.min(buffer.baseY * cell, Math.max(0, px));
+    // Set before scrollLines: its onScroll comes back synchronously and must be recognised as ours.
+    this.scrollLine = Math.round(this.scrollPos / cell);
+    const lines = this.scrollLine - buffer.viewportY;
+    if (lines) this.terminal.scrollLines(lines);
+    this.applyShift();
+  }
+
+  applyShift() {
+    const cell = this.cell;
+    // At most a line, so a frame xterm has not drawn yet cannot open a gap.
+    const offset = cell ? Math.max(-cell, Math.min(cell, this.scrollPos - this.drawnLine * cell)) : 0;
+    this.setShift(Math.abs(offset) < 0.01 ? 0 : offset);
+  }
+
+  setShift(px) {
+    if (px === this.shift || !this.screen) return;
+    this.shift = px;
+    this.screen.style.transform = px ? `translateY(${-px}px)` : '';
+  }
+
+  // Drops any glide and sub-line shift at once, for scrolls, resets and layouts this code did not make.
+  snapScroll() {
+    this.stopMotion();
+    if (!this.screen) return;
+    const y = this.terminal.buffer.active.viewportY;
+    // Taken as drawn: xterm draws it before the next paint, or, while it holds output back, shows its old rows unshifted.
+    this.scrollLine = this.drawnLine = y;
+    this.scrollPos = y * this.cellHeight();
+    this.setShift(0);
+  }
+
+  // Runs step(dt) once a frame until it returns false.
+  // xterm draws in an animation frame of its own, and one asked for inside a frame callback only runs a frame
+  // later. So ours is asked for first, and xterm's is kept queued behind it with a one-row refresh: a line a step
+  // scrolls to is then drawn in the same frame as the step's shift.
+  animate(from, step) {
+    this.stopMotion();
+    let prev = from; // event.timeStamp and rAF timestamps share one clock
+    const frame = now => {
+      const dt = Math.min(50, Math.max(0, now - prev));
+      prev = now;
+      if (!this.element.isConnected) {
+        this.snapScroll();
+        return;
+      }
+      this.motionFrame = requestAnimationFrame(frame);
+      if (!step(dt)) {
+        this.stopMotion();
+        return;
+      }
+      this.awaitRender = true;
+      this.terminal.refresh(0, 0);
+    };
+    this.motionFrame = requestAnimationFrame(frame);
+    this.terminal.refresh(0, 0);
+  }
+
+  stopMotion() {
+    cancelAnimationFrame(this.motionFrame);
+    this.motionFrame = 0;
     this.flingV = 0;
+    this.awaitRender = false;
   }
 
   focus() {

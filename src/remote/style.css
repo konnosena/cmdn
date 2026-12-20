@@ -175,7 +175,8 @@ h1, h2 { margin: 0; }
 .term-activity { padding: 0 4px; }
 .term-area { position: relative; flex: 1; min-height: 0; }
 .term-scroll { position: absolute; inset: 0; overflow: auto; padding: 4px; overscroll-behavior: contain; }
-.term-host { position: relative; }
+/* Touch scrolling shifts .xterm-screen by part of a line; nothing inside the host clips it. */
+.term-host { position: relative; overflow: hidden; }
 .term-host .xterm { height: 100%; }
 .term-host .xterm-viewport { overflow: hidden; }
 .term-measure { position: absolute; left: -9999px; top: 0; visibility: hidden; white-space: pre; line-height: normal; pointer-events: none; }
