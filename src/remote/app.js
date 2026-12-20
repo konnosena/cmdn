@@ -250,6 +250,10 @@ function handleState() {
     }
     if (Date.now() > until) app.pendingOpen = null;
   }
+  if (!app.paneId && listTouchHeld()) {
+    listTouch.pending = true;
+    return;
+  }
   render();
 }
 
@@ -806,6 +810,41 @@ function urgentActivity(workspace) {
 
 let listScreen = null;
 
+// Newest activity first. The sort is stable, so ties, and a PC that sends no updatedAt, keep the PC's order.
+function sortedWorkspaces() {
+  const time = workspace => (Number.isFinite(workspace.updatedAt) ? workspace.updatedAt : 0);
+  return [...(app.state?.workspaces || [])].sort((a, b) => time(b) - time(a));
+}
+
+// A re-order under a finger could make a tap land on another folder, so state updates wait
+// until the touch is over and its click has been handled.
+const listTouch = { fingers: 0, at: 0, timer: 0, pending: false };
+
+function listTouchHeld() {
+  // A touch whose end was lost (the list was replaced under it) must not freeze the list.
+  return listTouch.timer !== 0 || (listTouch.fingers > 0 && Date.now() - listTouch.at < 10000);
+}
+
+function trackListTouch(body) {
+  const touch = event => {
+    listTouch.at = Date.now();
+    listTouch.fingers = event.type === 'touchend' || event.type === 'touchcancel' ? event.touches.length : Math.max(1, event.touches.length);
+    if (event.type === 'touchstart') {
+      clearTimeout(listTouch.timer);
+      listTouch.timer = 0;
+    } else if (!listTouch.fingers && event.type !== 'touchmove') {
+      listTouch.timer = setTimeout(() => {
+        listTouch.timer = 0;
+        if (listTouch.pending) {
+          listTouch.pending = false;
+          render();
+        }
+      }, 300);
+    }
+  };
+  for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) body.addEventListener(type, touch, { passive: true });
+}
+
 function renderList() {
   if (!listScreen) {
     listScreen = {
@@ -820,10 +859,11 @@ function renderList() {
         button({ class: 'icon-button', 'aria-label': '新しいタブ', title: '新しいタブ', onclick: () => showNewTab() }, svg('plus'))),
       listScreen.status,
       listScreen.body);
+    trackListTouch(listScreen.body);
     void updateBell();
   }
   if (root.firstChild !== listScreen.element) root.replaceChildren(listScreen.element);
-  const workspaces = app.state?.workspaces || [];
+  const workspaces = sortedWorkspaces();
   const collapsed = loadCollapsed();
   const groups = workspaces.map((workspace, index) => {
     const closed = collapsed.includes(workspace.path);
@@ -904,9 +944,9 @@ function renderStatus() {
 // --- new tab ----------------------------------------------------------------
 
 function showNewTab() {
-  const workspaces = app.state?.workspaces || [];
+  const workspaces = sortedWorkspaces();
   const current = app.paneId && findPane(app.paneId)?.workspace.path;
-  let selected = current || app.state?.activeWorkspace || workspaces[0]?.path;
+  let selected = current || app.state?.activeWorkspace || app.state?.workspaces?.[0]?.path;
   const close = () => sheet.remove();
   const list = el('div', { class: 'sheet-list', role: 'radiogroup', 'aria-label': 'フォルダー' });
   const renderChoices = () => list.replaceChildren(...workspaces.map(workspace => button({

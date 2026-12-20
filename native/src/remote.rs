@@ -1028,6 +1028,14 @@ impl Remote {
         Ok(())
     }
 
+    /// Types into a terminal for the phone. The desktop is told, so the
+    /// folder counts as having had activity.
+    fn write_input(&self, pane: &str, data: String) {
+        if self.terminals.write(pane, data) {
+            (self.emit)("remote-input", json!({ "pane": pane }));
+        }
+    }
+
     fn start_pane(&self, pane: &str) -> Result<(), &'static str> {
         if find_pane(&self.lock().published, pane).is_none() {
             return Err("端末が見つかりません。");

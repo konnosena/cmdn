@@ -721,12 +721,26 @@ function paneOrder(node) {
   return [...paneOrder(node.first), ...paneOrder(node.second)];
 }
 
+// The phone lists folders by this, newest first. Output does not move it, only changes and input.
+function workspaceUpdatedAt(workspace) {
+  return Math.max(0, ...workspace.tabs.flatMap(tab => paneOrder(tab.root).map(pane => pane.changedAt)));
+}
+
+// Publishes only when the phone's order can change: not while this folder is already the newest.
+function paneChanged(pane) {
+  const workspace = pane.workspace;
+  const before = workspaceUpdatedAt(workspace);
+  const others = [...workspaces.values()].filter(other => other !== workspace);
+  if (!(before > Math.max(0, ...others.map(workspaceUpdatedAt)))) schedulePublish();
+}
+
 function remoteState() {
   return {
     activeWorkspace: current?.path ?? null,
     workspaces: [...workspaces.values()].map(workspace => ({
       path: workspace.path,
       name: workspace.name,
+      updatedAt: workspaceUpdatedAt(workspace),
       tabs: workspace.tabs.map(tab => ({
         key: String(tab.number),
         number: tab.number,
@@ -945,6 +959,9 @@ function createPane(tab, number = tab.nextPane, shell = 'cmd') {
     },
     resolveTerminalAppearance(windowsAppearance, appearancePreferences), shell);
   pane.onRunningChange = schedulePublish;
+  pane.onChanged = paneChanged;
+  // Panes created while restoring at startup stay at 0, so anything after startup ranks above them.
+  if (!restoring) pane.changedAt = Date.now();
   terminals.set(pane.id, pane);
   tab.panes.add(pane);
   schedulePublish();
@@ -1228,6 +1245,7 @@ api.onRemoteStartPane(id => void initialized.then(() => {
   if (!tab.mounted) mountTab(tab);
   else if (!pane.running && !pane.disposed) void pane.start();
 }));
+api.onRemoteInput(id => terminals.get(id)?.markChanged());
 api.onRemoteSettings(() => void initialized.then(openRemoteSettings));
 api.onRemoteStatus(status => {
   if (!status || typeof status !== 'object') return;

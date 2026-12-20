@@ -38,6 +38,9 @@ export class TerminalPane {
     // True once the shell session exists, so the phone can attach to it.
     this.connected = false;
     this.onRunningChange = undefined;
+    // When something last happened here (ms since epoch; 0 for a restored pane). Output does not count.
+    this.changedAt = 0;
+    this.onChanged = undefined;
     // While the phone owns the size, xterm follows the PTY instead of the window.
     this.remoteOwned = false;
     this.desktopSize = undefined;
@@ -167,8 +170,15 @@ export class TerminalPane {
     else this.searchAddon.findNext(term, options);
   }
 
+  markChanged() {
+    // The owner looks at the old time first, to tell whether the order changes.
+    this.onChanged?.(this);
+    this.changedAt = Date.now();
+  }
+
   insertPaths(paths) {
     if (!this.running || !paths.length) return;
+    this.markChanged();
     this.claim();
     window.cmdn.writeTerminal(this.id, formatDroppedPaths(paths, this.shell));
   }
@@ -207,10 +217,16 @@ export class TerminalPane {
     });
     // Only user input takes the size back; xterm's own replies also arrive through onData.
     // onKey fires before the key's data, and capture runs before xterm's paste and IME handlers.
-    this.terminal.onKey(() => this.claim());
+    this.terminal.onKey(() => {
+      this.markChanged();
+      this.claim();
+    });
     for (const type of ['paste', 'compositionend', 'input']) {
       this.host.addEventListener(type, event => {
-        if (event.target === this.terminal.textarea && !(type === 'input' && event.isComposing)) this.claim();
+        if (event.target === this.terminal.textarea && !(type === 'input' && event.isComposing)) {
+          this.markChanged();
+          this.claim();
+        }
       }, { capture: true });
     }
     this.terminal.parser.registerOscHandler(7501, data => this.handleProgramStatus(data));
@@ -275,6 +291,7 @@ export class TerminalPane {
   setActivity(activity) {
     if (this.activity === activity) return;
     this.activity = activity;
+    this.changedAt = Date.now();
     this.onActivity();
   }
 
@@ -351,6 +368,7 @@ export class TerminalPane {
     // Finish one paste before starting another, so key repeat cannot pile up image saves.
     if (!this.running || this.pasting) return;
     this.pasting = true;
+    this.markChanged();
     this.claim();
     void window.cmdn.pasteClipboard().then(content => {
       if (!this.running) return;

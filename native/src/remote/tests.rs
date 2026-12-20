@@ -98,6 +98,48 @@ fn counting_remote() -> (tempfile::TempDir, Arc<Remote>, Arc<Mutex<usize>>) {
 }
 
 #[test]
+fn phone_input_is_reported_for_known_terminals_only() {
+    use std::env;
+    use tauri::ipc::Channel;
+
+    let profile = tempfile::tempdir().unwrap();
+    let terminals = Terminals::default();
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let log = events.clone();
+    let remote = Remote::new(
+        profile.path().into(),
+        terminals.clone(),
+        Arc::new(move |name, payload| {
+            log.lock()
+                .unwrap()
+                .push(json!({ "event": name, "payload": payload }))
+        }),
+    );
+    remote.write_input("missing", "x".into());
+    assert!(events.lock().unwrap().is_empty());
+
+    let system = PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32");
+    terminals
+        .clone()
+        .start(
+            "t1".into(),
+            profile.path().into(),
+            system,
+            Shell::Cmd,
+            crate::terminal::pty_size(80, 24),
+            Channel::new(|_| Ok(())),
+        )
+        .unwrap();
+    remote.write_input("t1", "x".into());
+    remote.write_input("missing", "x".into());
+    terminals.close_all();
+    assert_eq!(
+        *events.lock().unwrap(),
+        [json!({ "event": "remote-input", "payload": { "pane": "t1" } })]
+    );
+}
+
+#[test]
 fn repeated_failures_are_reported_once() {
     let (_profile, remote, count) = counting_remote();
     let stopped = || "Tailscale に接続していません。".to_string();

@@ -234,10 +234,14 @@ impl Terminals {
         }
     }
 
-    fn input(&self, id: &str, input: Input) {
-        if let Some(session) = self.0.lock().unwrap().sessions.get(id) {
-            let _ = session.input.send(input);
-        }
+    /// Whether a session by that id exists.
+    fn input(&self, id: &str, input: Input) -> bool {
+        let state = self.0.lock().unwrap();
+        let Some(session) = state.sessions.get(id) else {
+            return false;
+        };
+        let _ = session.input.send(input);
+        true
     }
 
     pub fn set_listener(&self, listener: Listener) {
@@ -289,8 +293,9 @@ impl Terminals {
         });
     }
 
-    pub fn write(&self, id: &str, data: String) {
-        self.input(id, Input::Write(data));
+    /// Returns false when there is no such terminal.
+    pub fn write(&self, id: &str, data: String) -> bool {
+        self.input(id, Input::Write(data))
     }
 
     /// Registers a remote viewer and returns the output so far, with no gap or

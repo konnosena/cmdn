@@ -12,6 +12,9 @@
 // Web updates: GET /api/web-version reports dist/remote's version. POST /mock/web-version {"version":"x"} makes it
 // report another one; add "serve":true to also put it in the served index.html, as if that build were installed.
 // POST /mock/web-version {} goes back to the built one. /mock/log lists the checks under webVersionChecks.
+// Order: each workspace carries updatedAt, as the PC does (ms; 0 = nothing since startup). Activity changes, input,
+// start and open-tab bump it. POST /mock/bump?path=FOLDER[&at=MS] sets it by hand (at=0 resets), omit updatedAt
+// from the state with ?legacy=1 (POST /mock/bump?legacy=1, again with legacy=0 to restore).
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -78,18 +81,26 @@ const claude = [
 pane('p-busy', 'cmd', { activity: 'working', cwd: 'C:\\Users\\me\\プロジェクト', ring: `${banner}C:\\Users\\me\\プロジェクト>claude\r\n${claude}` });
 
 const workspaces = [
-  { path: 'C:\\work\\demo', name: 'demo', tabs: [
+  { path: 'C:\\work\\demo', name: 'demo', updatedAt: 0, tabs: [
     { key: 't1', name: '', active: true, panes: ['p-echo'] },
     { key: 't2', name: 'claude', active: false, panes: ['p-dsr', 'p-wsl'] },
   ] },
-  { path: 'C:\\Users\\me\\プロジェクト', name: 'プロジェクト', tabs: [{ key: 't3', name: '', active: true, panes: ['p-busy'] }] },
+  { path: 'C:\\Users\\me\\プロジェクト', name: 'プロジェクト', updatedAt: 0, tabs: [{ key: 't3', name: '', active: true, panes: ['p-busy'] }] },
 ];
+
+let legacy = false;
+// Never goes backwards or repeats, so a bump always changes the order.
+function bump(workspace, at) {
+  workspace.updatedAt = at ?? Math.max(workspace.updatedAt + 1, Date.now());
+}
+const workspaceOf = id => workspaces.find(workspace => workspace.tabs.some(tab => tab.panes.includes(id)));
 
 function publishedState() {
   return {
     activeWorkspace: workspaces[0].path,
     workspaces: workspaces.map(workspace => ({
       path: workspace.path, name: workspace.name,
+      ...(legacy ? {} : { updatedAt: workspace.updatedAt }),
       tabs: workspace.tabs.map(tab => ({
         key: tab.key, name: tab.name, active: tab.active,
         panes: tab.panes.map(id => {
@@ -197,12 +208,15 @@ function handleMessage(client, message) {
         applySize(p, p.remote);
       }
       echo(p, String(message.data));
+      bump(workspaceOf(p.id));
+      broadcastState();
       break;
     case 'start':
       if (!p || p.running) break;
       setTimeout(() => {
         p.running = true;
         p.ring = Buffer.from(`Welcome to Ubuntu\r\n${prompt(p)}`);
+        bump(workspaceOf(p.id));
         broadcastState();
       }, 600);
       break;
@@ -215,6 +229,7 @@ function handleMessage(client, message) {
         output(p2, prompt(p2));
         for (const tab of workspace.tabs) tab.active = false;
         workspace.tabs.push({ key: id, name: '', active: true, panes: [id] });
+        bump(workspace);
         broadcastState();
       }, 500);
       break;
@@ -506,6 +521,13 @@ const server = createServer(async (request, response) => {
       console.log(`[web-version] ${webOverride ? `${version}${serve ? ' (served)' : ''}` : 'built'}`);
       return json(response, 200, { version: webOverride?.version || await builtVersion() });
     }
+    if (path === '/mock/bump' && request.method === 'POST') {
+      if (url.searchParams.has('legacy')) legacy = url.searchParams.get('legacy') === '1';
+      const workspace = workspaces.find(item => item.path === url.searchParams.get('path'));
+      if (workspace) bump(workspace, url.searchParams.has('at') ? Number(url.searchParams.get('at')) : undefined);
+      broadcastState();
+      return json(response, 200, workspaces.map(({ path, updatedAt }) => ({ path, updatedAt })));
+    }
     if (path === '/mock/drop' && request.method === 'POST') {
       for (const client of clients) client.socket.destroy();
       return json(response, 200, {});
@@ -560,6 +582,7 @@ setInterval(() => {
   const next = ['working', 'working', 'blocked', 'ready'][tick % 4];
   if (next !== p.activity) {
     p.activity = next;
+    bump(workspaceOf(p.id));
     broadcastState();
   }
 }, 4000);

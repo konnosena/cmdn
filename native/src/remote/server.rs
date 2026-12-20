@@ -645,7 +645,7 @@ async fn handle(
             if claim {
                 remote.terminals.claim(&pane, Owner::Remote);
             }
-            remote.terminals.write(&pane, data);
+            remote.write_input(&pane, data);
             None
         }
         ClientMessage::Start { pane } => remote.start_pane(&pane).err(),

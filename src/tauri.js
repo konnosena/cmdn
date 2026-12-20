@@ -156,6 +156,9 @@ window.cmdn = {
   onRemoteStartPane: callback => subscribe('remote-start-pane', ({ pane } = {}) => {
     if (typeof pane === 'string') callback(pane);
   }),
+  onRemoteInput: callback => subscribe('remote-input', ({ pane } = {}) => {
+    if (typeof pane === 'string') callback(pane);
+  }),
   onTerminalSize: callback => subscribe('terminal-size', ({ id, cols, rows, owner } = {}) => {
     if (typeof id === 'string' && Number.isSafeInteger(cols) && Number.isSafeInteger(rows) && cols > 0 && rows > 0
       && (owner === 'desktop' || owner === 'remote')) callback(id, cols, rows, owner);
