@@ -777,6 +777,33 @@ function placeUpdateBar(screen) {
 
 // --- list -------------------------------------------------------------------
 
+// Folders the user closed on the list, by path. The list is rebuilt on every state update, so this
+// lives in storage, not in the DOM.
+const collapsedKey = 'cmdn-remote-collapsed';
+const collapsedMax = 100;
+
+function loadCollapsed() {
+  try {
+    const value = JSON.parse(localStorage.getItem(collapsedKey));
+    return Array.isArray(value) ? value.filter(item => typeof item === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function toggleCollapsed(path) {
+  const paths = loadCollapsed();
+  const at = paths.indexOf(path);
+  if (at >= 0) paths.splice(at, 1);
+  else paths.push(path);
+  try { localStorage.setItem(collapsedKey, JSON.stringify(paths.slice(-collapsedMax))); } catch { /* storage full or blocked: the state just won't stick */ }
+}
+
+function urgentActivity(workspace) {
+  const found = new Set((workspace.tabs || []).flatMap(tab => (tab.panes || []).map(pane => pane.activity)));
+  return ['blocked', 'ready', 'working'].find(activity => found.has(activity)) || '';
+}
+
 let listScreen = null;
 
 function renderList() {
@@ -797,13 +824,28 @@ function renderList() {
   }
   if (root.firstChild !== listScreen.element) root.replaceChildren(listScreen.element);
   const workspaces = app.state?.workspaces || [];
-  const groups = workspaces.map(workspace => el('section', { class: 'workspace' },
-    el('div', { class: 'workspace-head' },
-      svg('folder'),
-      el('div', { class: 'workspace-text' },
-        el('div', { class: 'workspace-name truncate' }, workspace.name || workspace.path),
-        el('div', { class: 'workspace-path truncate' }, workspace.path))),
-    ...(workspace.tabs || []).map((tab, index) => renderTab(workspace, tab, index))));
+  const collapsed = loadCollapsed();
+  const groups = workspaces.map((workspace, index) => {
+    const closed = collapsed.includes(workspace.path);
+    const tabsId = `workspace-tabs-${index}`;
+    // A closed folder still surfaces its most urgent pane, so a question waiting there stays visible.
+    const urgent = closed ? urgentActivity(workspace) : '';
+    return el('section', { class: `workspace${closed ? ' is-collapsed' : ''}` },
+      button({
+        class: 'workspace-head',
+        'aria-expanded': String(!closed),
+        'aria-controls': tabsId,
+        onclick: () => { toggleCollapsed(workspace.path); renderList(); },
+      },
+        svg('folder'),
+        el('div', { class: 'workspace-text' },
+          el('div', { class: 'workspace-name truncate' }, workspace.name || workspace.path),
+          el('div', { class: 'workspace-path truncate' }, workspace.path)),
+        activityBadge(urgent),
+        svg('chevronDown')),
+      el('div', { id: tabsId, hidden: closed },
+        ...(closed ? [] : (workspace.tabs || []).map((tab, i) => renderTab(workspace, tab, i)))));
+  });
   if (!app.state) groups.push(el('p', { class: 'empty' }, '接続しています…'));
   else if (!workspaces.length) groups.push(el('p', { class: 'empty' }, 'PCのcmdnで開いているフォルダーはありません'));
   groups.push(button({ class: 'text-button forget', onclick: () => lock() }, 'ロックする'));
