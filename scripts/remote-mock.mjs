@@ -85,7 +85,7 @@ const workspaces = [
     { key: 't1', name: '', active: true, panes: ['p-echo'] },
     { key: 't2', name: 'claude', active: false, panes: ['p-dsr', 'p-wsl'] },
   ] },
-  { path: 'C:\\Users\\me\\プロジェクト', name: 'プロジェクト', updatedAt: 0, tabs: [{ key: 't3', name: '', active: true, panes: ['p-busy'] }] },
+  { path: 'C:\\Users\\me\\プロジェクト', name: 'プロジェクト', updatedAt: 0, tabs: [{ key: 't3', name: '', title: 'Fix the login bug', active: true, panes: ['p-busy'] }] },
 ];
 
 let legacy = false;
@@ -103,6 +103,7 @@ function publishedState() {
       ...(legacy ? {} : { updatedAt: workspace.updatedAt }),
       tabs: workspace.tabs.map(tab => ({
         key: tab.key, name: tab.name, active: tab.active,
+        ...(legacy ? {} : { title: tab.title || '' }),
         panes: tab.panes.map(id => {
           const p = panes.get(id);
           return { id, number: p.number, shell: p.shell, label: p.label, activity: p.activity, running: p.running };

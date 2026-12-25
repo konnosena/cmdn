@@ -1090,13 +1090,13 @@ fn find_pane<'a>(state: &'a Value, pane: &str) -> Option<(&'a Value, &'a Value, 
         })
 }
 
-/// "<workspace name> · <tab name or pane label>"
+/// "<workspace name> · <tab name, program title or pane label>"
 fn pane_title(state: &Value, pane: &str) -> Option<String> {
     let (workspace, tab, pane) = find_pane(state, pane)?;
     let workspace = workspace["name"].as_str().unwrap_or_default();
-    let tab = tab["name"]
-        .as_str()
-        .filter(|name| !name.is_empty())
+    let tab = ["name", "title"]
+        .iter()
+        .find_map(|field| tab[field].as_str().filter(|text| !text.is_empty()))
         .or_else(|| pane["label"].as_str())
         .unwrap_or_default();
     Some(match (workspace.is_empty(), tab.is_empty()) {

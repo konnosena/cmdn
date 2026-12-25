@@ -15,6 +15,7 @@ use tauri::{
     State,
     ipc::{Channel, InvokeResponseBody},
 };
+use winreg::{RegKey, enums::HKEY_CURRENT_USER};
 
 use crate::Workspace;
 
@@ -33,8 +34,15 @@ use shared::{Shared, SizeChange, Subscriber};
 const SHUTDOWN_POLL: Duration = Duration::from_millis(250);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const CONSOLE_CLOSE_GRACE: Duration = Duration::from_secs(3);
+// Each prompt marks itself with OSC 133;A and reports its folder with OSC 9;9,
+// which Windows Terminal reads too, so that new tabs and splits can start there.
+// The string avoids double quotes, which the command line would have to escape.
 const POWERSHELL_PROMPT: &str = "$global:__cmdnPrompt = $function:prompt; \
-    function global:prompt { ('{0}]133;A{1}' -f [char]27, [char]7) + (& $global:__cmdnPrompt) }";
+    function global:prompt { ('{0}]133;A{1}' -f [char]27, [char]7) \
+    + $(if ($PWD.Provider.Name -eq 'FileSystem') { '{0}]9;9;{1}{2}{1}{0}\\' -f [char]27, [char]34, $PWD.ProviderPath }) \
+    + (& $global:__cmdnPrompt) }";
+/// cmd's prompt reports its folder with OSC 9;9 before the visible prompt.
+const CMD_FOLDER_PROMPT: &str = r"$E]9;9;$P$E\";
 // Send the key-down and key-up events in ConPTY's Win32 input mode.
 const CTRL_C: &str = "\x1b[67;46;3;1;8;1_\x1b[67;46;3;0;8;1_";
 
@@ -526,6 +534,79 @@ fn wsl_location(directory: &str) -> Option<(&str, String)> {
     (!distro.is_empty()).then(|| (distro, format!("/{path}")))
 }
 
+/// `\\<server>\<share>` of a network path.
+fn network_share(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix(r"\\")?;
+    let server = rest.find('\\')?;
+    let share = rest[server + 1..]
+        .find('\\')
+        .map_or(rest.len(), |end| server + 1 + end);
+    (server > 0 && share > server + 1).then(|| &path[..share + 2])
+}
+
+/// Whether a folder a shell reported may be opened at all. Only local drives,
+/// WSL and the workspace's own network share qualify: even looking at another
+/// server's share would send it the user's Windows credentials.
+fn allowed_start_directory(path: &str, folder: &Path) -> bool {
+    if path.chars().any(char::is_control) || path.contains(['"', '/']) {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    let drive =
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+    if (!drive && !path.starts_with(r"\\"))
+        || path
+            .split('\\')
+            .skip(if drive { 1 } else { 2 })
+            .any(|part| part == "." || part == "..")
+    {
+        return false;
+    }
+    drive
+        || wsl_location(path).is_some()
+        || network_share(path).is_some_and(|share| {
+            network_share(&folder.to_string_lossy())
+                .is_some_and(|folder| folder.eq_ignore_ascii_case(share))
+        })
+}
+
+/// The folder a new shell starts in: the requested one while it is still an
+/// allowed folder, otherwise the workspace folder.
+fn start_directory(requested: Option<&str>, folder: PathBuf) -> PathBuf {
+    requested
+        .filter(|path| allowed_start_directory(path, &folder))
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
+        .unwrap_or(folder)
+}
+
+/// The distro a WSL terminal in `directory` runs, which names its files'
+/// Windows paths.
+fn wsl_distro(directory: &Path) -> Option<String> {
+    match wsl_location(&directory.to_string_lossy()) {
+        Some((distro, _)) => Some(distro.into()),
+        None => default_wsl_distro(),
+    }
+}
+
+fn default_wsl_distro() -> Option<String> {
+    let lxss = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Lxss")
+        .ok()?;
+    let id: String = lxss.get_value("DefaultDistribution").ok()?;
+    let name: String = lxss
+        .open_subkey(id)
+        .ok()?
+        .get_value("DistributionName")
+        .ok()?;
+    let plain = !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['\\', '/'])
+        && !name.chars().any(char::is_control);
+    plain.then_some(name)
+}
+
 fn shell_command(
     shell: Shell,
     system: &Path,
@@ -568,10 +649,21 @@ fn shell_command(
     Ok(command)
 }
 
+/// The user's prompt, or cmd's default, after the OSC 9;9 folder report.
+fn cmd_prompt(existing: Option<&str>) -> String {
+    match existing.filter(|prompt| !prompt.is_empty()) {
+        // Windows Terminal's guide has users add the report themselves.
+        Some(prompt) if prompt.contains("]9;9;") => prompt.into(),
+        Some(prompt) => format!("{CMD_FOLDER_PROMPT}{prompt}"),
+        None => format!("{CMD_FOLDER_PROMPT}$P$G"),
+    }
+}
+
 fn cmd(system: &Path, directory: &Path) -> CommandBuilder {
     let mut command = CommandBuilder::new(system.join("cmd.exe"));
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
+    command.env("PROMPT", cmd_prompt(env::var("PROMPT").ok().as_deref()));
     if directory.to_string_lossy().starts_with(r"\\") {
         // CMD requires a temporary drive mapping for a UNC working directory.
         command.cwd(system);
@@ -612,28 +704,38 @@ pub(crate) fn pty_size(cols: u16, rows: u16) -> PtySize {
     }
 }
 
+/// What the desktop learns about a shell it started.
+#[derive(Serialize)]
+pub struct Started {
+    /// For WSL, the distro, which names the Windows paths of its Linux folders.
+    distro: Option<String>,
+}
+
+/// Starts a shell for the workspace folder `directory`, in `cwd` instead
+/// while that is still an allowed folder.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn terminal_create(
     state: State<'_, Workspace>,
     id: String,
     directory: PathBuf,
+    cwd: Option<String>,
     shell: Option<Shell>,
     cols: u16,
     rows: u16,
     output: Channel,
-) -> Result<(), String> {
+) -> Result<Started, String> {
     let terminals = state.terminals.clone();
     let system = state.system.clone();
+    let shell = shell.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
+        let directory = start_directory(cwd.as_deref(), directory);
+        let distro = (shell == Shell::Wsl)
+            .then(|| wsl_distro(&directory))
+            .flatten();
         terminals
-            .start(
-                id,
-                directory,
-                system,
-                shell.unwrap_or_default(),
-                pty_size(cols, rows),
-                output,
-            )
+            .start(id, directory, system, shell, pty_size(cols, rows), output)
+            .map(|()| Started { distro })
             .map_err(|error| error.to_string())
     })
     .await

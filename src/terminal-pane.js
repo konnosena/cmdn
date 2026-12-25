@@ -14,6 +14,39 @@ const notificationInterval = 3000;
 
 const compositionSegments = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 
+// The longest tab label taken from a program's title, in characters.
+const tabTitleLength = 200;
+// A shell's own executable says nothing about what runs in it.
+const shellTitle = /^(?:(?:.*[\\/])?(?:powershell|pwsh|wsl|wslhost)(?:\.exe)?|windows powershell)$/i;
+// cmd shows `<path>\cmd.exe` at the prompt and `<path>\cmd.exe - <command>` while a command runs.
+const cmdTitle = /^(?:.*?[\\/])?cmd\.exe(?: - (.*))?$/is;
+// Claude Code animates a status glyph in front of its title.
+const claudeGlyph = /^[✳◐◑◓◒]\uFE0F?\s+/;
+
+// A program's title as a tab label: '' when it names only the shell.
+export function cleanTitle(title) {
+  const text = String(title)
+    .replace(/\p{Cc}/gu, ' ')
+    .replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (shellTitle.test(text)) return '';
+  const command = cmdTitle.exec(text);
+  const label = (command ? command[1] ?? '' : text).replace(claudeGlyph, '').trim();
+  return Array.from(label).slice(0, tabTitleLength).join('');
+}
+
+// The path in an OSC 7 `file://<host>/<path>` URL.
+function fileUrlPath(url) {
+  const match = /^file:\/\/[^/]*(\/[^?#]*)/i.exec(url);
+  if (!match) return '';
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return '';
+  }
+}
+
 const defaultTheme = {
   background: '#000000', foreground: '#f0f0f0', cursor: '#f0f0f0',
   selectionBackground: '#333333', black: '#1c1c1c', red: '#f07d86', green: '#81cb9e',
@@ -58,6 +91,15 @@ export class TerminalPane {
     this.activity = '';
     this.hasProgramStatus = false;
     this.hasClaudeTitle = false;
+    // The program's title, cleaned for the tab label.
+    this.title = '';
+    this.onTitle = undefined;
+    // The folder the shell starts in; undefined for the workspace folder.
+    this.directory = undefined;
+    // The folder the shell last reported, as a Windows path, for new tabs and splits.
+    this.cwd = undefined;
+    // A WSL shell's distro, which names the Windows paths of its Linux folders.
+    this.distro = undefined;
     this.disposed = false;
     this.element = document.createElement('section');
     this.element.className = 'terminal-pane';
@@ -255,7 +297,18 @@ export class TerminalPane {
       if (data === 'A' || data.startsWith('A;')) this.clearActivity();
       return false;
     });
+    this.terminal.parser.registerOscHandler(7, data => {
+      this.reportFolder(fileUrlPath(data));
+      return true;
+    });
+    // Only 9;9 (Windows Terminal's folder report); other OSC 9 sequences go to their own handlers.
+    this.terminal.parser.registerOscHandler(9, data => {
+      if (!data.startsWith('9;')) return false;
+      this.reportFolder(data.slice(2).replace(/^"(.*)"$/s, '$1'));
+      return true;
+    });
     this.terminal.onTitleChange(title => this.handleTitleActivity(title));
+    this.terminal.onTitleChange(title => this.setTitle(title));
     this.terminal.onResize(({ cols, rows }) => {
       if (this.running && !this.remoteOwned) window.cmdn.resizeTerminal(this.id, cols, rows);
       this.onUpdate();
@@ -341,6 +394,31 @@ export class TerminalPane {
     const match = /^([✳◐◑◓◒])\uFE0F?\s+(.+)$/.exec(title);
     if (title === 'Claude Code' || match?.[2] === 'Claude Code') this.hasClaudeTitle = true;
     if (match && this.hasClaudeTitle) this.setActivity(match[1] === '✳' ? 'ready' : 'working');
+  }
+
+  setTitle(title) {
+    const label = this.running ? cleanTitle(title) : '';
+    if (label === this.title) return;
+    this.title = label;
+    this.onTitle?.(this);
+  }
+
+  // Keeps a reported folder as a Windows path; one that has none leaves the folder unknown.
+  reportFolder(path) {
+    // OSC 7 writes a drive path as /C:/Users.
+    const drive = /^\/?([a-z]:)([\\/].*)?$/is.exec(path);
+    if (drive) {
+      this.cwd = drive[1] + (drive[2] || '\\').replaceAll('/', '\\');
+    } else if (path.startsWith('\\\\') || (this.shell !== 'wsl' && path.startsWith('//'))) {
+      this.cwd = path.replaceAll('/', '\\');
+    } else if (this.shell === 'wsl' && path.startsWith('/')) {
+      // WSL mounts drives at /mnt/<letter>; other folders are under \\wsl.localhost\<distro>.
+      const mount = /^\/mnt\/([a-z])(\/.*)?$/is.exec(path);
+      this.cwd = mount ? `${mount[1].toUpperCase()}:${(mount[2] || '\\').replaceAll('/', '\\')}`
+        : this.distro ? `\\\\wsl.localhost\\${this.distro}${path.replaceAll('/', '\\')}` : undefined;
+    } else {
+      this.cwd = undefined;
+    }
   }
 
   clearActivity() {
@@ -514,8 +592,14 @@ export class TerminalPane {
     this.fit();
     this.running = true;
     this.status.textContent = '';
+    this.setTitle('');
+    // Until the shell reports a folder, assume the one it was asked to start in.
+    this.cwd = this.directory;
+    this.distro = undefined;
     try {
-      await window.cmdn.createTerminal(this.id, this.workspace.path, this.terminal.cols, this.terminal.rows, this.shell);
+      const started = await window.cmdn.createTerminal(this.id, this.workspace.path, this.terminal.cols,
+        this.terminal.rows, this.shell, this.directory);
+      if (typeof started?.distro === 'string') this.distro = started.distro;
       if (this.running && !this.disposed) this.setConnected(true);
     } catch (error) {
       if (this.disposed) return;
@@ -528,6 +612,7 @@ export class TerminalPane {
     this.running = false;
     this.setConnected(false);
     this.clearActivity();
+    this.setTitle('');
     this.status.textContent = label;
     this.exitActions.hidden = false;
   }

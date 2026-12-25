@@ -48,6 +48,20 @@ fn notification_titles_name_the_workspace_and_tab() {
 }
 
 #[test]
+fn notification_titles_use_the_program_title_after_the_tab_name() {
+    let mut state = state();
+    state["workspaces"][0]["tabs"][0]["title"] = "Fix the login bug".into();
+    state["workspaces"][0]["tabs"][1]["title"] = "npm test".into();
+    assert_eq!(
+        pane_title(&state, "t1").as_deref(),
+        Some("work · Fix the login bug")
+    );
+    assert_eq!(pane_title(&state, "t3").as_deref(), Some("work · server"));
+    state["workspaces"][0]["tabs"][0]["title"] = "".into();
+    assert_eq!(pane_title(&state, "t1").as_deref(), Some("work · cmd"));
+}
+
+#[test]
 fn qr_code_is_inline_svg() {
     let svg = qr_svg("https://pc.tailnet.ts.net:8443/#pair=ABCD2345").unwrap();
     assert!(svg.starts_with("<svg"));

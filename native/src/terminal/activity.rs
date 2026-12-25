@@ -341,6 +341,17 @@ mod tests {
     }
 
     #[test]
+    fn folder_reports_do_not_change_activity() {
+        let mut tracker = ActivityTracker::default();
+        tracker.feed(b"\x1b]9;4;3\x07");
+        // cmd's and PowerShell's prompts report their folder with OSC 9;9.
+        assert!(tracker.feed(b"\x1b]9;9;C:\\work\\sub\x1b\\").is_empty());
+        assert!(tracker.feed(b"\x1b]9;9;\"C:\\a;4;0\"\x1b\\").is_empty());
+        assert!(tracker.feed(b"\x1b]7;file://pc/C:/work\x1b\\").is_empty());
+        assert_eq!(tracker.activity(), PaneActivity::Working);
+    }
+
+    #[test]
     fn oversized_sequences_are_dropped() {
         let mut tracker = ActivityTracker::default();
         let mut input = b"\x1b]7501;state=working:".to_vec();

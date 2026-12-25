@@ -136,8 +136,13 @@ function findPane(id) {
   return null;
 }
 
+// The user's name for the tab, else its program's title. An older cmdn sends no title.
+function tabName(tab) {
+  return tab.name || (typeof tab.title === 'string' ? tab.title : '');
+}
+
 function paneTitle({ tab, pane }) {
-  const name = tab.name || pane.label || shellLabels[pane.shell] || 'cmd';
+  const name = tabName(tab) || pane.label || shellLabels[pane.shell] || 'cmd';
   return tab.panes.length > 1 ? `${name} · ${pane.label || shellLabels[pane.shell]} ${pane.number}` : name;
 }
 
@@ -896,10 +901,10 @@ function renderList() {
 function renderTab(workspace, tab, index) {
   const panes = tab.panes || [];
   if (panes.length === 1) {
-    return el('div', { class: `tab${tab.active ? ' is-active' : ''}` }, paneRow({ workspace, tab, pane: panes[0] }, tab.name || panes[0].label || shellLabels[panes[0].shell]));
+    return el('div', { class: `tab${tab.active ? ' is-active' : ''}` }, paneRow({ workspace, tab, pane: panes[0] }, tabName(tab) || panes[0].label || shellLabels[panes[0].shell]));
   }
   return el('div', { class: `tab${tab.active ? ' is-active' : ''}` },
-    el('div', { class: 'tab-head truncate' }, tab.name || `タブ ${index + 1}`),
+    el('div', { class: 'tab-head truncate' }, tabName(tab) || `タブ ${index + 1}`),
     ...panes.map(pane => paneRow({ workspace, tab, pane }, `${pane.label || shellLabels[pane.shell]} ${pane.number}`, true)));
 }
 
