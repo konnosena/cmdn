@@ -413,13 +413,23 @@ function updateStatus() {
 
 function setActivePane(tab, pane) {
   if (tab.activePane === pane) return;
+  const title = tab.activePane?.title || '';
   tab.activePane?.element.classList.remove('is-active');
   tab.activePane = pane;
   pane?.element.classList.add('is-active');
+  if ((pane?.title || '') !== title) paneTitleChanged(tab, pane);
   if (current?.activeTab === tab) {
     updateStatus();
     saveWorkspaceLayout();
   }
+}
+
+// The label follows the active pane's program title unless the user named the tab.
+function paneTitleChanged(tab, pane) {
+  if (pane !== tab.activePane || tab.name) return;
+  const button = get(`${tab.layoutElement.id}-tab`);
+  if (button) showTabLabel(button, tab);
+  schedulePublish();
 }
 
 const activityLabels = { working: '処理中', blocked: '応答待ち', ready: '入力待ち' };
@@ -466,6 +476,13 @@ function tabShells(tab) {
   return Object.keys(shellLabels).filter(shell => used.has(shell));
 }
 
+function showTabLabel(button, tab) {
+  const name = tab.name || tab.activePane?.title;
+  const shellNames = tabShells(tab).map(shell => shellLabels[shell]).join('・');
+  button.querySelector('.cmd-tab-label').textContent = name || `タブ ${tab.number}`;
+  button.title = name ? `${name} (${shellNames})` : shellNames;
+}
+
 function renderTabs(workspace) {
   tabList.replaceChildren();
   for (const tab of workspace?.tabs || []) {
@@ -484,19 +501,16 @@ function renderTabs(workspace) {
     select.setAttribute('aria-controls', tab.layoutElement.id);
     const label = document.createElement('span');
     label.className = 'cmd-tab-label';
-    label.textContent = tab.name || `タブ ${tab.number}`;
-    const shells = tabShells(tab);
-    const shellNames = shells.map(shell => shellLabels[shell]).join('・');
-    select.title = tab.name ? `${tab.name} (${shellNames})` : shellNames;
     const shellIcons = document.createElement('span');
     shellIcons.className = 'cmd-tab-shells';
-    for (const shell of shells) {
+    for (const shell of tabShells(tab)) {
       const mark = icon(shell);
       mark.classList.add('cmd-tab-shell');
       mark.dataset.shell = shell;
       shellIcons.append(mark);
     }
     select.append(shellIcons, label, activityIndicator());
+    showTabLabel(select, tab);
     showActivity(select, [...tab.panes]);
     // Keep the current tab's button so that a double click reaches it.
     select.addEventListener('click', () => active ? tab.activePane?.focus() : activateTab(tab));
@@ -549,9 +563,7 @@ function renameTab(tab) {
     finished = true;
     if (commit) {
       tab.name = Array.from(input.value.trim()).slice(0, api.tabNameLength).join('');
-      button.querySelector('.cmd-tab-label').textContent = tab.name || `タブ ${tab.number}`;
-      const shellNames = tabShells(tab).map(shell => shellLabels[shell]).join('・');
-      button.title = tab.name ? `${tab.name} (${shellNames})` : shellNames;
+      showTabLabel(button, tab);
       saveWorkspaceLayout();
     }
     item.hidden = false;
@@ -745,6 +757,8 @@ function remoteState() {
         key: String(tab.number),
         number: tab.number,
         name: tab.name || '',
+        // The active pane's program title, cleaned as the tab shows it. Older phone pages ignore it.
+        title: tab.activePane?.title || '',
         active: workspace.activeTab === tab,
         panes: paneOrder(tab.root).map(pane => ({
           id: pane.id,
@@ -960,6 +974,7 @@ function createPane(tab, number = tab.nextPane, shell = 'cmd', directory = undef
     },
     resolveTerminalAppearance(windowsAppearance, appearancePreferences), shell);
   pane.directory = directory;
+  pane.onTitle = () => paneTitleChanged(tab, pane);
   pane.onRunningChange = schedulePublish;
   pane.onChanged = paneChanged;
   // Panes created while restoring at startup stay at 0, so anything after startup ranks above them.

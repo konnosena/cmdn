@@ -8,6 +8,27 @@ export const shellLabels = { cmd: 'cmd', powershell: 'PowerShell', wsl: 'WSL' };
 
 const compositionSegments = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 
+const titleLength = 200;
+// A shell's own executable says nothing about what runs in it.
+const shellTitle = /^(?:(?:.*[\\/])?(?:powershell|pwsh|wsl|wslhost)(?:\.exe)?|windows powershell)$/i;
+// cmd shows `<path>\cmd.exe` at the prompt and `<path>\cmd.exe - <command>` while a command runs.
+const cmdTitle = /^(?:.*?[\\/])?cmd\.exe(?: - (.*))?$/is;
+// Claude Code animates a status glyph in front of its title.
+const claudeGlyph = /^[✳◐◑◓◒]\uFE0F?\s+/;
+
+// A program's title as a tab label: '' when it names only the shell.
+export function cleanTitle(title) {
+  const text = String(title)
+    .replace(/\p{Cc}/gu, ' ')
+    .replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (shellTitle.test(text)) return '';
+  const command = cmdTitle.exec(text);
+  const label = (command ? command[1] ?? '' : text).replace(claudeGlyph, '').trim();
+  return Array.from(label).slice(0, titleLength).join('');
+}
+
 // The path in an OSC 7 `file://<host>/<path>` URL.
 function fileUrlPath(url) {
   const match = /^file:\/\/[^/]*(\/[^?#]*)/i.exec(url);
@@ -59,6 +80,9 @@ export class TerminalPane {
     this.activity = '';
     this.hasProgramStatus = false;
     this.hasClaudeTitle = false;
+    // The program's title, cleaned for the tab label.
+    this.title = '';
+    this.onTitle = undefined;
     // The folder the shell starts in; undefined for the workspace folder.
     this.directory = undefined;
     // The folder the shell last reported, as a Windows path, for new tabs and splits.
@@ -269,6 +293,7 @@ export class TerminalPane {
       return true;
     });
     this.terminal.onTitleChange(title => this.handleTitleActivity(title));
+    this.terminal.onTitleChange(title => this.setTitle(title));
     this.terminal.onResize(({ cols, rows }) => {
       if (this.running && !this.remoteOwned) window.cmdn.resizeTerminal(this.id, cols, rows);
       this.onUpdate();
@@ -313,6 +338,13 @@ export class TerminalPane {
     const match = /^([✳◐◑◓◒])\uFE0F?\s+(.+)$/.exec(title);
     if (title === 'Claude Code' || match?.[2] === 'Claude Code') this.hasClaudeTitle = true;
     if (match && this.hasClaudeTitle) this.setActivity(match[1] === '✳' ? 'ready' : 'working');
+  }
+
+  setTitle(title) {
+    const label = this.running ? cleanTitle(title) : '';
+    if (label === this.title) return;
+    this.title = label;
+    this.onTitle?.(this);
   }
 
   // Keeps a reported folder as a Windows path; one that has none leaves the folder unknown.
@@ -503,6 +535,7 @@ export class TerminalPane {
     this.fit();
     this.running = true;
     this.status.textContent = '';
+    this.setTitle('');
     // Until the shell reports a folder, assume the one it was asked to start in.
     this.cwd = this.directory;
     this.distro = undefined;
@@ -522,6 +555,7 @@ export class TerminalPane {
     this.running = false;
     this.setConnected(false);
     this.clearActivity();
+    this.setTitle('');
     this.status.textContent = label;
     this.exitActions.hidden = false;
   }
