@@ -112,6 +112,132 @@ fn maps_wsl_network_paths_to_linux_paths() {
 }
 
 #[test]
+fn cmd_prompt_reports_the_folder_before_the_visible_prompt() {
+    assert_eq!(cmd_prompt(None), r"$E]9;9;$P$E\$P$G");
+    assert_eq!(cmd_prompt(Some("")), r"$E]9;9;$P$E\$P$G");
+    assert_eq!(cmd_prompt(Some("$P$G")), r"$E]9;9;$P$E\$P$G");
+    assert_eq!(cmd_prompt(Some("$T $P$_$G ")), r"$E]9;9;$P$E\$T $P$_$G ");
+    // A prompt that already reports its folder is left alone.
+    assert_eq!(cmd_prompt(Some(r"$e]9;9;$P$e\$P$G")), r"$e]9;9;$P$e\$P$G");
+}
+
+#[test]
+fn reported_folders_must_be_local_or_in_the_workspace_share() {
+    let local = Path::new(r"C:\work");
+    let share = Path::new(r"\\server\share\project");
+    for path in [
+        r"C:\",
+        r"D:\a b\c",
+        r"\\wsl.localhost\Ubuntu\home\me",
+        r"\\wsl$\Debian",
+    ] {
+        assert!(allowed_start_directory(path, local), "{path}");
+    }
+    assert!(allowed_start_directory(
+        r"\\SERVER\Share\project\sub",
+        share
+    ));
+    for path in [
+        r"\\server\share\project",
+        r"\\other\share",
+        r"\\?\C:\work",
+        r"\\.\pipe\name",
+        r"\\wsl.localhost\..\server\share",
+        r"C:\work\..\other",
+        "C:/work",
+        "C:\\a\nb",
+        r#"C:\a"b"#,
+        "work",
+        "/home/me",
+        "",
+    ] {
+        assert!(!allowed_start_directory(path, local), "{path}");
+    }
+    assert!(!allowed_start_directory(r"\\server\sharex\a", share));
+    assert_eq!(
+        network_share(r"\\server\share\a\b"),
+        Some(r"\\server\share")
+    );
+    assert_eq!(network_share(r"\\server\share"), Some(r"\\server\share"));
+    assert_eq!(network_share(r"\\server"), None);
+    assert_eq!(network_share(r"\\server\"), None);
+}
+
+#[test]
+fn a_missing_reported_folder_falls_back_to_the_workspace() {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = directory.path().to_path_buf();
+    let sub = folder.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let file = folder.join("file.txt");
+    fs::write(&file, "").unwrap();
+    let start =
+        |requested: &Path| start_directory(Some(&requested.to_string_lossy()), folder.clone());
+    assert_eq!(start(&sub), sub);
+    assert_eq!(start(&folder.join("gone")), folder);
+    assert_eq!(start(&file), folder);
+    assert_eq!(start_directory(None, folder.clone()), folder);
+    // Another server is never looked at.
+    assert_eq!(
+        start_directory(Some(r"\\192.0.2.1\share"), folder.clone()),
+        folder
+    );
+}
+
+#[test]
+fn cmd_and_powershell_prompts_report_their_folder() {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = directory.path().join("a b;c");
+    fs::create_dir(&folder).unwrap();
+    let test = TestTerminals(Terminals::default());
+    let terminals = &test.0;
+    let system = PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32");
+    let path = folder.display().to_string();
+    for (shell, report) in [
+        (Shell::Cmd, format!("\x1b]9;9;{path}\x1b\\")),
+        (Shell::Powershell, format!("\x1b]9;9;\"{path}\"\x1b\\")),
+    ] {
+        let id = format!("{shell:?}");
+        let (found, reported) = mpsc::channel();
+        let responder = terminals.clone();
+        let terminal = id.clone();
+        let output = Mutex::new(Vec::new());
+        let channel = Channel::new(move |message| {
+            if let InvokeResponseBody::Raw(bytes) = message
+                && let Some((&0, data)) = bytes.split_first()
+            {
+                if data.windows(4).any(|chunk| chunk == b"\x1b[6n") {
+                    responder.input(&terminal, Input::Write("\x1b[1;1R".into()));
+                }
+                let mut output = output.lock().unwrap();
+                output.extend_from_slice(data);
+                if output
+                    .windows(report.len())
+                    .any(|chunk| chunk == report.as_bytes())
+                {
+                    let _ = found.send(());
+                }
+            }
+            Ok(())
+        });
+        terminals
+            .clone()
+            .start(
+                id,
+                folder.clone(),
+                system.clone(),
+                shell,
+                pty_size(90, 24),
+                channel,
+            )
+            .unwrap();
+        reported
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap_or_else(|_| panic!("{shell:?} did not report {path}"));
+    }
+}
+
+#[test]
 fn idle_shells_do_not_count_as_running_programs() {
     let directory = tempfile::tempdir().unwrap();
     let test = TestTerminals(Terminals::default());

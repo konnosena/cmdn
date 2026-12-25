@@ -337,7 +337,7 @@ function openShellTab({ shell, elevated }) {
     // An elevated shell cannot live in a tab, so it opens in its own window after UAC.
     api.openElevated(shell, current.path).catch(error => showError(error.message));
   } else {
-    openTab(current, 'single', shell);
+    openTab(current, 'single', shell, true, current.activeTab?.activePane?.cwd);
   }
 }
 
@@ -949,7 +949,8 @@ function redrawLayout(tab) {
   updateStatus();
 }
 
-function createPane(tab, number = tab.nextPane, shell = 'cmd') {
+// `directory` is where the shell starts instead of the workspace folder, while it still exists.
+function createPane(tab, number = tab.nextPane, shell = 'cmd', directory = undefined) {
   tab.nextPane = Math.max(tab.nextPane, number + 1);
   const pane = new TerminalPane(tab.workspace, number,
     () => setActivePane(tab, pane),
@@ -958,6 +959,7 @@ function createPane(tab, number = tab.nextPane, shell = 'cmd') {
       schedulePublish();
     },
     resolveTerminalAppearance(windowsAppearance, appearancePreferences), shell);
+  pane.directory = directory;
   pane.onRunningChange = schedulePublish;
   pane.onChanged = paneChanged;
   // Panes created while restoring at startup stay at 0, so anything after startup ranks above them.
@@ -1004,10 +1006,10 @@ function restoreTabs(workspace, saved) {
   setTabCount(workspace);
 }
 
-function openTab(workspace, preset, shell = 'cmd', focus = true) {
+function openTab(workspace, preset, shell = 'cmd', focus = true, directory = undefined) {
   const tab = createTab(workspace);
   const count = { single: 1, right: 2, bottom: 2, grid: 4 }[preset];
-  const [first, second, third, fourth] = Array.from({ length: count }, () => createPane(tab, undefined, shell));
+  const [first, second, third, fourth] = Array.from({ length: count }, () => createPane(tab, undefined, shell, directory));
   switch (preset) {
     case 'single':
       tab.root = first;
@@ -1035,7 +1037,7 @@ function openTab(workspace, preset, shell = 'cmd', focus = true) {
 
 function addPane(tab, direction) {
   const active = tab.activePane;
-  const pane = createPane(tab, undefined, active?.shell);
+  const pane = createPane(tab, undefined, active?.shell, active?.cwd);
   tab.root = updateLayout(tab.root, active, splitLayout(direction, active, pane));
   redrawLayout(tab);
   setActivePane(tab, pane);
@@ -1123,7 +1125,7 @@ function handleShortcut(event) {
     };
   } else if (ctrl && event.shiftKey && ['T', 'W', 'D', 'E'].includes(key)) {
     const command = {
-      T: () => openTab(current, 'single', tab?.activePane?.shell),
+      T: () => openTab(current, 'single', tab?.activePane?.shell, true, tab?.activePane?.cwd),
       W: () => tab && closePaneOrTab(tab),
       D: () => tab && addPane(tab, 'right'),
       E: () => tab && addPane(tab, 'bottom'),

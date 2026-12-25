@@ -73,7 +73,9 @@ function readWorkspace(value) {
   };
 }
 
-function createTerminal(id, directory, cols, rows, shell) {
+// The shell starts in `cwd` while that is still a folder, otherwise in `directory`.
+// Resolves to { distro }, a WSL shell's distro or null.
+function createTerminal(id, directory, cols, rows, shell, cwd) {
   const session = {};
   const decoder = new TextDecoder();
   const output = new Channel(buffer => {
@@ -88,7 +90,7 @@ function createTerminal(id, directory, cols, rows, shell) {
       onTerminalExit(id, new DataView(bytes.buffer).getUint32(1, true));
     }
   });
-  session.ready = call('terminal_create', { id, directory, shell, cols, rows, output }).catch(error => {
+  session.ready = call('terminal_create', { id, directory, cwd: cwd ?? null, shell, cols, rows, output }).catch(error => {
     if (sessions.get(id) === session) sessions.delete(id);
     throw error;
   });
