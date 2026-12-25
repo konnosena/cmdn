@@ -88,6 +88,12 @@ export class TerminalPane {
       scrollback: 7000,
       windowsPty: { backend: 'conpty' },
       allowProposedApi: true,
+      // OSC 8 links (Claude Code prints them) would otherwise get xterm's confirm() and window.open().
+      linkHandler: {
+        activate: (event, uri) => {
+          if (event.ctrlKey) window.cmdn.openUrl(uri);
+        },
+      },
     });
     this.fitAddon = new FitAddon();
     this.searchAddon = new SearchAddon();
