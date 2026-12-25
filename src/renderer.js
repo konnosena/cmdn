@@ -3,6 +3,7 @@ import './style.css';
 import './tauri.js';
 import { FolderTree, folderKey, folderName } from './folder-tree.js';
 import { icon } from './icons.js';
+import { cleanText, titleLength } from './osc-requests.js';
 import { TerminalPane, shellLabels } from './terminal-pane.js';
 import { readAppearancePreferences, resolveTerminalAppearance, terminalSchemes } from './terminal-settings.js';
 
@@ -759,6 +760,18 @@ function remoteState() {
   };
 }
 
+// A program's notification becomes a toast titled with its folder, unless the user can already see the pane.
+function showPaneNotification(pane, title, body) {
+  const { workspace } = pane;
+  if (document.hasFocus() && current === workspace && workspace.activeTab?.panes.has(pane)) return false;
+  // A notification with only one text shows it as the message, under the folder's name.
+  if (!body) [title, body] = ['', title];
+  const folder = cleanText(workspace.name, 40);
+  const head = title && cleanText(title, titleLength - folder.length - 3);
+  api.showNotification(head ? `${head} · ${folder}` : folder, body);
+  return true;
+}
+
 // A plain timer, because animation frames stop while the window is hidden in the tray.
 function schedulePublish() {
   if (publishTimer) return;
@@ -960,6 +973,7 @@ function createPane(tab, number = tab.nextPane, shell = 'cmd') {
     resolveTerminalAppearance(windowsAppearance, appearancePreferences), shell);
   pane.onRunningChange = schedulePublish;
   pane.onChanged = paneChanged;
+  pane.onNotification = showPaneNotification;
   // Panes created while restoring at startup stay at 0, so anything after startup ranks above them.
   if (!restoring) pane.changedAt = Date.now();
   terminals.set(pane.id, pane);

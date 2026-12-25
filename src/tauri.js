@@ -183,6 +183,7 @@ window.cmdn = {
   onTerminalExit: callback => { onTerminalExit = callback; },
   pasteClipboard: () => call('paste_clipboard'),
   writeClipboard: text => send('write_clipboard', { text }),
+  showNotification: (title, body) => send('show_notification', { title, body }),
   openElevated: (shell, directory) => call('open_elevated', { shell, directory }),
   openUrl: url => send('open_url', { url }),
   onFileDrag: ({ over, drop, leave }) => {

@@ -3,8 +3,14 @@ import { FitAddon } from '@xterm/addon-fit';
 import { SearchAddon } from '@xterm/addon-search';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { formatDroppedPaths } from './shell-paths.js';
+import {
+  KittyNotifications, bodyLength, cleanText, clipboardText, notificationPayloadLimit, titleLength,
+} from './osc-requests.js';
 
 export const shellLabels = { cmd: 'cmd', powershell: 'PowerShell', wsl: 'WSL' };
+
+// A pane shows at most one toast in this time, so a misbehaving program cannot flood the desktop.
+const notificationInterval = 3000;
 
 const compositionSegments = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 
@@ -41,6 +47,10 @@ export class TerminalPane {
     // When something last happened here (ms since epoch; 0 for a restored pane). Output does not count.
     this.changedAt = 0;
     this.onChanged = undefined;
+    // Set by the owner: shows a program's notification and returns true, or false while the pane is in view.
+    this.onNotification = undefined;
+    this.quietUntil = 0;
+    this.kittyNotifications = new KittyNotifications();
     // While the phone owns the size, xterm follows the PTY instead of the window.
     this.remoteOwned = false;
     this.desktopSize = undefined;
@@ -237,6 +247,10 @@ export class TerminalPane {
     }
     this.terminal.parser.registerOscHandler(7501, data => this.handleProgramStatus(data));
     this.terminal.parser.registerOscHandler(9, data => this.handleProgress(data));
+    this.terminal.parser.registerOscHandler(9, data => this.handleTextNotification(data));
+    this.terminal.parser.registerOscHandler(777, data => this.handleNotifyCommand(data));
+    this.terminal.parser.registerOscHandler(99, data => this.handleKittyNotification(data));
+    this.terminal.parser.registerOscHandler(52, data => this.handleClipboard(data));
     this.terminal.parser.registerOscHandler(133, data => {
       if (data === 'A' || data.startsWith('A;')) this.clearActivity();
       return false;
@@ -272,6 +286,47 @@ export class TerminalPane {
     if (this.running && !this.hasProgramStatus) {
       this.setActivity(match[1] === '1' || match[1] === '3' ? 'working' : '');
     }
+    return true;
+  }
+
+  // OSC 9 with text is iTerm2's notification. A number first is a ConEmu command instead,
+  // such as 4 (progress) or 9 (directory), so it is left to the other OSC 9 handlers.
+  handleTextNotification(data) {
+    if (/^\d+(?:;|$)/.test(data)) return false;
+    if (data.length <= notificationPayloadLimit) this.notify('', data);
+    return true;
+  }
+
+  // OSC 777;notify;title;body, from urxvt and foot. Other 777 commands are not notifications.
+  handleNotifyCommand(data) {
+    if (!data.startsWith('notify;')) return false;
+    if (data.length <= notificationPayloadLimit) {
+      const [, title, ...body] = data.split(';');
+      this.notify(title, body.join(';'));
+    }
+    return true;
+  }
+
+  handleKittyNotification(data) {
+    const notification = this.kittyNotifications.handle(data);
+    if (notification) this.notify(notification.title, notification.body);
+    return true;
+  }
+
+  notify(title, body) {
+    if (!this.running || !this.onNotification) return;
+    const now = Date.now();
+    if (now < this.quietUntil) return;
+    title = cleanText(title, titleLength);
+    body = cleanText(body, bodyLength);
+    if (!title && !body) return;
+    if (this.onNotification(this, title, body)) this.quietUntil = now + notificationInterval;
+  }
+
+  // OSC 52 copies a program's text, for example from vim or tmux over SSH. It never reads the clipboard.
+  handleClipboard(data) {
+    const text = this.running ? clipboardText(data) : undefined;
+    if (text) window.cmdn.writeClipboard(text);
     return true;
   }
 
@@ -450,6 +505,7 @@ export class TerminalPane {
 
   async start() {
     this.terminal.reset();
+    this.kittyNotifications.clear();
     this.exitActions.hidden = true;
     // A new session starts with the desktop size.
     this.remoteOwned = false;
