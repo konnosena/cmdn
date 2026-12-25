@@ -174,6 +174,21 @@ fn set_clipboard_text(text: String) -> Result<(), arboard::Error> {
     arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text))
 }
 
+/// Shows a notification a program sent (OSC 9, 777 or 99). The page decides
+/// when, and titles it with the program's folder.
+#[tauri::command]
+async fn show_notification(
+    app: AppHandle,
+    state: State<'_, Workspace>,
+    title: String,
+    body: String,
+) -> Result<(), String> {
+    let (title, body) =
+        notification::program_toast(&title, &body).ok_or("The notification is empty")?;
+    notification::show(&app, &state.profile, &title, &body);
+    Ok(())
+}
+
 #[tauri::command]
 fn open_url(url: String) -> Result<(), String> {
     if !is_web_url(&url) {
@@ -490,7 +505,7 @@ fn main() {
             let toaster = app.handle().clone();
             let folder = profile.clone();
             remote.set_toast(Arc::new(move |body| {
-                notification::show(&toaster, &folder, body)
+                notification::show(&toaster, &folder, "cmdn", &body)
             }));
             remote.start_if_enabled();
             app.manage(Workspace {
@@ -576,6 +591,7 @@ fn main() {
             remote_publish,
             clipboard::paste_clipboard,
             write_clipboard,
+            show_notification,
             open_url,
             elevated::open_elevated,
             window_action,
