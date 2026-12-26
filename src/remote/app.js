@@ -1,6 +1,7 @@
 import { icon } from '../icons.js';
 import { formatDroppedPaths } from '../shell-paths.js';
 import { Connection } from './connection.js';
+import { applyPageTheme, loadDisplay, saveDisplay, spacings, terminalDisplay, textSizes, themes } from './display.js';
 import { TerminalView } from './term-view.js';
 
 // Not a secret: only picks the first screen's wording. The passkey is the device's identity.
@@ -30,6 +31,8 @@ const extraShapes = {
   enter: '<path d="m9 10-5 5 5 5"/><path d="M20 4v7a4 4 0 0 1-4 4H4"/>',
   send: '<path d="M12 19V5m-6 6 6-6 6 6"/>',
   keyboard: '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M18 13h.01M8 16h8"/>',
+  display: '<path d="m3 17 4.5-10 4.5 10M4.6 13.5h5.8"/><path d="M15 17v-3.6a2.6 2.6 0 0 1 5.2 0V17m0-2.2h-5"/>',
+  check: '<path d="M20 6 9 17l-5-5"/>',
 };
 
 function svg(name) {
@@ -89,7 +92,10 @@ const app = {
   // Panes the user brought on screen (opened, started, returned to): claim the PTY size once after the next resize.
   claimOnAttach: new Set(),
   drafts: new Map(),
+  // Text size, line spacing and theme on this phone (display.js).
+  display: loadDisplay(),
 };
+applyPageTheme(app.display);
 
 const root = document.getElementById('app');
 const toastElement = el('div', { class: 'toast', role: 'status', hidden: true });
@@ -860,6 +866,7 @@ function renderList() {
     listScreen.element = el('div', { class: 'screen list-screen' },
       el('header', { class: 'top-bar' },
         el('h1', { class: 'top-title' }, 'cmdn'),
+        displayButton(),
         listScreen.bell,
         button({ class: 'icon-button', 'aria-label': '新しいタブ', title: '新しいタブ', onclick: () => showNewTab() }, svg('plus'))),
       listScreen.status,
@@ -988,6 +995,68 @@ function showNewTab() {
   document.body.append(sheet);
 }
 
+// --- display ----------------------------------------------------------------
+
+function displayButton() {
+  return button({ class: 'icon-button', 'aria-label': '表示', title: '表示', onclick: showDisplay }, svg('display'));
+}
+
+function setDisplay(key, id) {
+  if (app.display[key] === id) return;
+  app.display = { ...app.display, [key]: id };
+  saveDisplay(app.display);
+  applyPageTheme(app.display);
+  terminalView.setDisplay(terminalDisplay(app.display));
+}
+
+// Each choice applies at once; the backdrop stays clear so the screen behind shows it.
+function showDisplay() {
+  document.querySelector('.sheet-backdrop')?.remove();
+  // The on-screen keyboard would cover the sheet.
+  document.activeElement?.blur?.();
+  const radios = [];
+  const sync = () => {
+    for (const radio of radios) radio.element.setAttribute('aria-checked', String(app.display[radio.key] === radio.id));
+  };
+  const group = (key, label, options, kind, content) => el('div', {},
+    el('div', { class: 'setting-label', id: `display-${key}` }, label),
+    el('div', { class: kind, role: 'radiogroup', 'aria-labelledby': `display-${key}` }, ...options.map(option => {
+      const element = button({
+        class: kind === 'segmented' ? 'segment' : 'theme-choice',
+        role: 'radio',
+        onclick: () => { setDisplay(key, option.id); sync(); },
+      }, ...content(option));
+      radios.push({ key, id: option.id, element });
+      return element;
+    })));
+  const styled = (element, styles) => {
+    for (const [name, value] of Object.entries(styles)) element.style.setProperty(name, value);
+    return element;
+  };
+  const close = () => sheet.remove();
+  const sheet = el('div', { class: 'sheet-backdrop is-clear', onclick: event => { if (event.target === sheet) close(); } },
+    el('div', { class: 'sheet display-sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': '表示' },
+      el('div', { class: 'sheet-head' },
+        el('h2', {}, '表示'),
+        button({ class: 'icon-button', 'aria-label': '閉じる', onclick: close }, svg('close'))),
+      el('div', { class: 'display-settings' },
+        group('size', '文字サイズ', textSizes, 'segmented', size => [styled(el('span', {}, size.label), { 'font-size': `${size.font}px` })]),
+        group('spacing', '行間', spacings, 'segmented', spacing => [spacing.label]),
+        // Each choice is drawn in its own colours.
+        group('theme', 'テーマ', themes, 'theme-grid', theme => {
+          const colors = theme.terminal;
+          return [styled(el('span', { class: 'theme-swatch' },
+            el('span', { class: 'theme-text' },
+              el('span', { class: 'theme-name truncate' }, theme.label),
+              el('span', { class: 'theme-dots' }, ...['red', 'yellow', 'green', 'cyan', 'blue', 'magenta']
+                .map(name => styled(el('span', { class: 'theme-dot' }), { background: colors[name] })))),
+            svg('check')),
+          { '--swatch-background': colors.background, '--swatch-text': colors.foreground })];
+        }))));
+  sync();
+  document.body.append(sheet);
+}
+
 // --- terminal ---------------------------------------------------------------
 
 let termScreen = null;
@@ -1006,6 +1075,7 @@ const terminalView = new TerminalView({
   },
   // A text box grown by a long message should not shrink the PTY.
   extraHeight: () => (termScreen ? Math.max(0, termScreen.input.offsetHeight - 40) : 0),
+  display: terminalDisplay(app.display),
 });
 let naturalTimer = 0;
 
@@ -1103,6 +1173,7 @@ function buildTerminalScreen() {
       screen.shell,
       el('div', { class: 'term-heading' }, screen.title, screen.subtitle),
       screen.activity,
+      displayButton(),
       button({
         class: 'icon-button', 'aria-label': 'キーボードで直接入力', title: 'キーボードで直接入力',
         onclick: () => terminalView.focus(),

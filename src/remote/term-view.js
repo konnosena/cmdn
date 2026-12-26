@@ -1,16 +1,7 @@
 import { Terminal } from '@xterm/xterm';
 
-const theme = {
-  background: '#000000', foreground: '#f0f0f0', cursor: '#f0f0f0',
-  selectionBackground: '#333333', black: '#1c1c1c', red: '#f07d86', green: '#81cb9e',
-  yellow: '#e8bc7f', blue: '#82b6fa', magenta: '#c3a6ed', cyan: '#78cad9', white: '#dce5ee',
-  brightBlack: '#899bae', brightRed: '#ff9da5', brightGreen: '#a0ddb4', brightYellow: '#ffd194',
-  brightBlue: '#a3ccff', brightMagenta: '#dfbfff', brightCyan: '#9ee5ee', brightWhite: '#f4f8fd',
-};
-
-const lineHeight = 1.1;
-const naturalFont = 13;
 const minFont = 7;
+// The largest the text grows to fill the width when the PC's size has fewer columns, or the chosen size if larger.
 const maxFont = 16;
 
 // Touch scrolling.
@@ -25,7 +16,7 @@ const symbolFamily = `${monoFonts}, 'cmdn Symbols', monospace`;
 // xterm caches each glyph's width, so the terminal switches to the symbols only once they have loaded;
 // the new font string also makes it measure every glyph again.
 const symbolsLoaded = document.fonts
-  ? document.fonts.load(`${naturalFont}px 'cmdn Symbols'`, '\u23f5').then(faces => faces.length > 0, () => false)
+  ? document.fonts.load(`16px 'cmdn Symbols'`, '\u23f5').then(faces => faces.length > 0, () => false)
   : Promise.resolve(false);
 
 // Everything xterm can emit on its own (xterm 6.0.0 InputHandler/CoreBrowserTerminal/CoreMouseService).
@@ -48,10 +39,14 @@ export function stripReports(data) {
 }
 
 export class TerminalView {
-  constructor({ onInput, onNaturalSize, extraHeight = () => 0 }) {
+  // display: { fontSize, lineHeight, theme, contrast } from display.js.
+  constructor({ onInput, onNaturalSize, extraHeight = () => 0, display }) {
     this.onInput = onInput;
     this.onNaturalSize = onNaturalSize;
     this.extraHeight = extraHeight;
+    // The font size and line height the natural size is counted in.
+    this.naturalFont = display.fontSize;
+    this.lineHeight = display.lineHeight;
     this.cols = 80;
     this.rows = 24;
     this.replaying = false;
@@ -70,6 +65,7 @@ export class TerminalView {
     this.cell = 0;
     this.shift = 0;
     this.screenSize = '';
+    this.realigning = false; // xterm's scroll events are ours while realignViewport runs
 
     this.element = document.createElement('div');
     this.element.className = 'term-scroll';
@@ -78,7 +74,7 @@ export class TerminalView {
     this.measure = document.createElement('span');
     this.measure.className = 'term-measure';
     this.measure.style.fontFamily = textFamily;
-    this.measure.style.fontSize = `${naturalFont}px`;
+    this.measure.style.fontSize = `${this.naturalFont}px`;
     this.measure.textContent = 'W'.repeat(40);
     this.element.append(this.host, this.measure);
 
@@ -86,9 +82,10 @@ export class TerminalView {
       cols: this.cols,
       rows: this.rows,
       fontFamily: textFamily,
-      fontSize: naturalFont,
-      lineHeight,
-      theme,
+      fontSize: this.naturalFont,
+      lineHeight: this.lineHeight,
+      theme: display.theme,
+      minimumContrastRatio: display.contrast,
       scrollback: 5000,
       cursorBlink: false,
       windowsPty: { backend: 'conpty' },
@@ -210,10 +207,25 @@ export class TerminalView {
     };
   }
 
-  // The width of one cell per pixel of font size, from a hidden run of the same font.
+  // The width of one cell per pixel of font size, from a hidden run of the same font at the natural size.
   cellRatio() {
     const rect = this.measure.getBoundingClientRect();
-    return { width: rect.width / 40 / naturalFont, height: rect.height / naturalFont };
+    return { width: rect.width / 40 / this.naturalFont, height: rect.height / this.naturalFont };
+  }
+
+  // A new text size or line spacing changes the natural size, which goes out as a rotation's would.
+  setDisplay({ fontSize, lineHeight, theme, contrast }) {
+    const { options } = this.terminal;
+    options.theme = theme;
+    options.minimumContrastRatio = contrast;
+    if (fontSize === this.naturalFont && lineHeight === this.lineHeight) return;
+    this.naturalFont = fontSize;
+    this.lineHeight = lineHeight;
+    this.measure.style.fontSize = `${fontSize}px`;
+    options.lineHeight = lineHeight;
+    // The rows move even when the grid keeps its size: the next layout measures the cell again.
+    this.screenSize = '';
+    this.handleContainerResize();
   }
 
   fitFont() {
@@ -222,7 +234,8 @@ export class TerminalView {
     if (width <= 0) return;
     const ratio = this.cellRatio();
     if (!ratio.width) return;
-    const size = Math.max(minFont, Math.min(maxFont, Math.floor((width / (this.cols * ratio.width)) * 4) / 4));
+    const largest = Math.max(maxFont, this.naturalFont);
+    const size = Math.max(minFont, Math.min(largest, Math.floor((width / (this.cols * ratio.width)) * 4) / 4));
     if (this.terminal.options.fontSize !== size) this.terminal.options.fontSize = size;
     this.layout();
   }
@@ -233,10 +246,12 @@ export class TerminalView {
     const screenWidth = this.screen.offsetWidth;
     const screenHeight = this.screen.offsetHeight;
     if (!screenWidth) return;
-    // Another font or grid moves every line: measure the rows again and drop any sub-line shift.
+    // Another font or grid moves every line: measure the rows again, put xterm's own scroll position
+    // back on the line it shows, and drop any sub-line shift.
     if (`${screenWidth}x${screenHeight}` !== this.screenSize) {
       this.screenSize = `${screenWidth}x${screenHeight}`;
       this.cell = 0;
+      this.realignViewport();
       this.snapScroll();
     }
     this.host.style.width = `${screenWidth}px`;
@@ -248,14 +263,29 @@ export class TerminalView {
     }
   }
 
+  // After a resize or a new row height, xterm 6's viewport keeps its old pixel scroll position (its sync is
+  // handed the line it last scrolled to, so it does not move) even when the lines it shows have moved, and
+  // scrollLines counts from that position: the first scroll after would jump by the difference. Going past
+  // the top clamps any old position to 0, and from there the way back down is exact. The move up also makes
+  // xterm read its new scroll height; should a stale one still cut the way down short, finish it.
+  realignViewport() {
+    const buffer = this.terminal.buffer.active;
+    const line = buffer.viewportY;
+    this.realigning = true;
+    this.terminal.scrollLines(-Number.MAX_SAFE_INTEGER);
+    this.terminal.scrollLines(line);
+    if (buffer.viewportY !== line) this.terminal.scrollLines(line - buffer.viewportY);
+    this.realigning = false;
+  }
+
   handleContainerResize() {
     this.fitFont();
     const { width } = this.available(true);
     const height = this.available(true).height + this.extraHeight();
     const ratio = this.cellRatio();
     if (width <= 0 || height <= 0 || !ratio.width) return;
-    const cols = Math.max(20, Math.floor(width / (ratio.width * naturalFont)));
-    const rows = Math.max(6, Math.floor((height - 2) / (ratio.height * naturalFont * lineHeight)));
+    const cols = Math.max(20, Math.floor(width / (ratio.width * this.naturalFont)));
+    const rows = Math.max(6, Math.floor((height - 2) / (ratio.height * this.naturalFont * this.lineHeight)));
     if (this.natural?.cols === cols && this.natural?.rows === rows) return;
     this.natural = { cols, rows };
     this.onNaturalSize(cols, rows);
@@ -403,7 +433,7 @@ export class TerminalView {
       }
     });
     this.terminal.onScroll(y => {
-      if (y === this.scrollLine) return;
+      if (y === this.scrollLine || this.realigning) return;
       if ((touching || this.motionFrame) && y < this.terminal.buffer.active.baseY) {
         // A full scrollback dropped its oldest lines and xterm moved up to keep the same text: follow it.
         const lines = y - this.scrollLine;

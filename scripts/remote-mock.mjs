@@ -79,11 +79,38 @@ const claude = [
   '✻ Thinking… (esc to interrupt)', '  ⏸ plan mode on (shift+tab to cycle)', '  ⏵⏵ auto mode on (shift+tab to cycle)', '',
 ].join('\r\n');
 pane('p-busy', 'cmd', { activity: 'working', cwd: 'C:\\Users\\me\\プロジェクト', ring: `${banner}C:\\Users\\me\\プロジェクト>claude\r\n${claude}` });
+// For the phone's display themes: the 16 colours, 256 colours, truecolor (Claude Code's own picks for a dark
+// terminal: faint on a light one), bold, dim and Japanese, then numbered lines to scroll.
+const sgr = (codes, text) => `\x1b[${codes}m${text}\x1b[0m`;
+const ansiNames = ['black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white'];
+const swatches = [
+  '\x1b[1m色見本\x1b[0m',
+  ansiNames.map((name, i) => sgr(30 + i, name)).join(' '),
+  ansiNames.map((name, i) => sgr(90 + i, name)).join(' '),
+  `${ansiNames.map((_, i) => sgr(40 + i, ` ${i} `)).join('')}${ansiNames.map((_, i) => sgr(100 + i, ` ${i + 8}`.padEnd(3))).join('')}`,
+  `256: ${Array.from({ length: 36 }, (_, i) => sgr(`38;5;${16 + i * 6}`, '█')).join('')}${Array.from({ length: 24 }, (_, i) => sgr(`38;5;${232 + i}`, '█')).join('')}`,
+  `${sgr('38;5;250', '256色 250 明るい灰色')} ${sgr('38;5;244', '256色 244')} ${sgr('38;5;214', '256色 214')}`,
+  sgr('38;2;255;255;255', '本文 rgb(255,255,255) Claude Codeの白い文字'),
+  sgr('38;2;200;200;200', '薄い灰色 rgb(200,200,200) light gray'),
+  sgr('38;2;153;153;153', '補足 rgb(153,153,153) inactive'),
+  sgr('38;2;80;80;80', 'とても薄い rgb(80,80,80) subtle'),
+  `${sgr('38;2;215;119;87', '⏺')} ${sgr('1;38;2;255;255;255', 'Update')}(src/app.js)`,
+  `  ${sgr('38;2;153;153;153', '⎿  Updated src/app.js with 2 additions')}`,
+  sgr('48;2;34;92;43;38;2;255;255;255', '+ const added = true; // 追加'),
+  sgr('48;2;122;41;54;38;2;255;255;255', '- const removed = true; // 削除'),
+  sgr('38;2;177;185;249', '❯ 次は何をしますか? (suggestion)'),
+  `${sgr(1, '太字 bold')} ${sgr(2, 'dim 暗い')} ${sgr('2;38;2;153;153;153', 'dim gray')} ${sgr(3, 'italic')} ${sgr(4, 'underline')}`,
+  '日本語：吾輩は猫である。名前はまだ無い。どこで生れたかとんと見当がつかぬ。',
+  sgr('38;2;136;136;136', '─'.repeat(40)),
+];
+const numbered = Array.from({ length: 60 }, (_, i) => `L${String(i + 1).padStart(3, '0')} ${sgr(90, 'scroll line')} ${['red', 'green', 'blue'].map((name, k) => sgr(31 + [0, 1, 3][k], name)).join(' ')}`);
+pane('p-colors', 'cmd', { ring: `${[...numbered, ...swatches].join('\r\n')}\r\nC:\\work\\demo>` });
 
 const workspaces = [
   { path: 'C:\\work\\demo', name: 'demo', updatedAt: 0, tabs: [
     { key: 't1', name: '', active: true, panes: ['p-echo'] },
     { key: 't2', name: 'claude', active: false, panes: ['p-dsr', 'p-wsl'] },
+    { key: 't4', name: '色見本', active: false, panes: ['p-colors'] },
   ] },
   { path: 'C:\\Users\\me\\プロジェクト', name: 'プロジェクト', updatedAt: 0, tabs: [{ key: 't3', name: '', title: 'Fix the login bug', active: true, panes: ['p-busy'] }] },
 ];
