@@ -58,6 +58,15 @@ fn embed_remote_app() {
         ));
     }
     source.push_str("];\n");
+    let update = dist.join("android.update");
+    println!("cargo:rerun-if-changed={}", update.display());
+    if update.is_file() {
+        source.push_str(&format!(
+            "pub static ANDROID_UPDATE: &[u8] = include_bytes!({update:?});\n"
+        ));
+    } else {
+        source.push_str("pub static ANDROID_UPDATE: &[u8] = &[];\n");
+    }
     let output = PathBuf::from(env::var("OUT_DIR").unwrap()).join("remote_assets.rs");
     fs::write(output, source).unwrap();
 }

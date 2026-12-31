@@ -38,12 +38,21 @@ export function stripReports(data) {
   return data.replace(reports, '');
 }
 
+// The smallest natural size, as the PC allows a client (MIN_COLS, MIN_ROWS in native/src/terminal/shared.rs).
+const minCols = 20;
+const minRows = 5;
+
 export class TerminalView {
   // display: { fontSize, lineHeight, theme, contrast } from display.js.
-  constructor({ onInput, onNaturalSize, extraHeight = () => 0, display }) {
+  // keyboardOpen: whether an on-screen keyboard may be taking the bottom of the screen.
+  constructor({ onInput, onNaturalSize, extraHeight = () => 0, keyboardOpen = () => false, display }) {
     this.onInput = onInput;
     this.onNaturalSize = onNaturalSize;
     this.extraHeight = extraHeight;
+    this.keyboardOpen = keyboardOpen;
+    // The space the terminal has without the on-screen keyboard: { width, height }.
+    this.full = null;
+    this.underKeyboard = false;
     // The font size and line height the natural size is counted in.
     this.naturalFont = display.fontSize;
     this.lineHeight = display.lineHeight;
@@ -66,6 +75,8 @@ export class TerminalView {
     this.shift = 0;
     this.screenSize = '';
     this.realigning = false; // xterm's scroll events are ours while realignViewport runs
+    this.wheeling = false; // a trackpad is scrolling: the position is ours until it rests
+    this.wheelGlide = false; // the glide is a mouse wheel's
 
     this.element = document.createElement('div');
     this.element.className = 'term-scroll';
@@ -111,22 +122,50 @@ export class TerminalView {
     for (const code of [4, 10, 11, 12, 17, 19]) {
       parser.registerOscHandler(code, data => data.split(';').includes('?'));
     }
+    // Mouse reports never reach the PTY (stripReports), so a program asking for them would only take away
+    // selecting with the mouse and scrolling with the wheel. A request that also sets other modes goes through.
+    const mouseModes = new Set([9, 1000, 1001, 1002, 1003, 1005, 1006, 1015, 1016]);
+    const onlyMouse = params => params.length > 0 && params.every(param => mouseModes.has(Array.isArray(param) ? param[0] : param));
+    parser.registerCsiHandler({ prefix: '?', final: 'h' }, onlyMouse);
+    parser.registerCsiHandler({ prefix: '?', final: 'l' }, onlyMouse);
+  }
+
+  // A physical keyboard: Ctrl+C copies a selection (else it is ^C), Ctrl+Shift+C always copies, and Ctrl+V or
+  // Ctrl+Shift+V pastes through the browser, which xterm wraps in bracketed paste when the program asked for it.
+  installKeys() {
+    this.terminal.attachCustomKeyEventHandler(event => {
+      if (event.type !== 'keydown' || !event.ctrlKey || event.altKey || event.metaKey) return true;
+      const key = event.key.toLowerCase();
+      if (key === 'v') return false; // the browser's paste event, which xterm handles
+      if (key !== 'c' || (!event.shiftKey && !this.terminal.hasSelection())) return true;
+      // Ctrl+Shift+C would open Chrome's element picker. Copied, the selection goes, as in Windows Terminal.
+      event.preventDefault();
+      const text = this.terminal.getSelection();
+      if (text) navigator.clipboard?.writeText(text).catch(() => {});
+      this.terminal.clearSelection();
+      return false;
+    });
   }
 
   mount(parent) {
-    parent.append(this.element);
+    // Moving the element would reset its scroll position.
+    if (this.element.parentNode !== parent) parent.append(this.element);
     if (!this.terminal.element) {
       this.terminal.open(this.host);
       const textarea = this.terminal.textarea;
       const mark = () => { this.lastUserEvent = performance.now(); };
       for (const type of ['keydown', 'beforeinput', 'input', 'compositionend', 'paste']) {
-        textarea.addEventListener(type, mark, true);
+        // Mark input before xterm's own capture handlers on the textarea.
+        this.host.addEventListener(type, mark, true);
       }
       textarea.setAttribute('enterkeyhint', 'send');
       this.screen = this.terminal.element.querySelector('.xterm-screen');
       new ResizeObserver(() => this.layout()).observe(this.screen);
       new ResizeObserver(() => this.handleContainerResize()).observe(this.element);
+      this.terminal.onWriteParsed(() => this.keepBottom());
+      this.terminal.onScroll(() => this.keepBottom());
       this.installTouchScroll();
+      this.installKeys();
     }
     this.snapScroll();
     this.handleContainerResize();
@@ -256,6 +295,7 @@ export class TerminalView {
     }
     this.host.style.width = `${screenWidth}px`;
     this.host.style.height = `${screenHeight}px`;
+    this.keepBottom();
     const { width } = this.available();
     const size = this.terminal.options.fontSize;
     if (screenWidth > width + 0.5 && size > minFont) {
@@ -278,17 +318,46 @@ export class TerminalView {
     this.realigning = false;
   }
 
+  // The natural size counts the height without the on-screen keyboard: a program redraws on every resize, and
+  // the keyboard comes and goes all the time. While it is up, the grid runs under it, with its last line in view.
+  // Any other change, a new width above all, counts at once.
   handleContainerResize() {
     this.fitFont();
-    const { width } = this.available(true);
-    const height = this.available(true).height + this.extraHeight();
+    const { width, height: measured } = this.available(true);
     const ratio = this.cellRatio();
-    if (width <= 0 || height <= 0 || !ratio.width) return;
-    const cols = Math.max(20, Math.floor(width / (ratio.width * this.naturalFont)));
-    const rows = Math.max(6, Math.floor((height - 2) / (ratio.height * this.naturalFont * this.lineHeight)));
+    if (width <= 0 || measured <= 0 || !ratio.width) return;
+    let height = measured;
+    if (this.keyboardOpen() && this.full && Math.abs(this.full.width - width) < 1) {
+      this.full.height = Math.max(this.full.height, measured);
+      height = this.full.height;
+    } else {
+      this.full = { width, height: measured };
+    }
+    this.underKeyboard = height > measured;
+    this.keepBottom();
+    height += this.extraHeight();
+    const cols = Math.max(minCols, Math.floor(width / (ratio.width * this.naturalFont)));
+    const rows = Math.max(minRows, Math.floor((height - 2) / (ratio.height * this.naturalFont * this.lineHeight)));
     if (this.natural?.cols === cols && this.natural?.rows === rows) return;
     this.natural = { cols, rows };
     this.onNaturalSize(cols, rows);
+  }
+
+  // While the keyboard covers the bottom of the grid, the last row with something on it, or the cursor, stays in
+  // view, where the prompt is.
+  keepBottom() {
+    if (!this.underKeyboard || !this.screen) return;
+    const buffer = this.terminal.buffer.active;
+    const rows = this.terminal.rows;
+    const cursor = buffer.baseY + buffer.cursorY - buffer.viewportY;
+    let last = rows - 1;
+    while (last > 0 && last !== cursor && !buffer.getLine(buffer.viewportY + last)?.translateToString(true).trim()) last--;
+    const rowHeight = this.screen.offsetHeight / rows;
+    const scroll = this.element.scrollTop;
+    const top = this.host.getBoundingClientRect().top - this.element.getBoundingClientRect().top + scroll;
+    const bottom = top + (last + 1) * rowHeight + parseFloat(getComputedStyle(this.element).paddingBottom);
+    const view = this.element.clientHeight;
+    if (bottom > scroll + view || bottom < scroll + rowHeight) this.element.scrollTop = Math.max(0, bottom - view);
   }
 
   // xterm 6 has no touch scrolling of its own; this adds drag and fling (momentum) scrolling.
@@ -416,11 +485,46 @@ export class TerminalView {
     surface.addEventListener('touchend', event => release(event, false), { passive: false });
     surface.addEventListener('touchcancel', event => release(event, true), { passive: false });
 
+    // The same scrolling for a mouse and a trackpad, in place of xterm's own: a wheel's notch glides by whole
+    // lines, a trackpad follows the fingers pixel by pixel and comes to rest on a line once they stop.
+    let wheelTarget = 0;
+    let wheelRest = 0;
+    this.host.addEventListener('wheel', event => {
+      if (event.ctrlKey) return; // the browser's zoom
+      event.stopPropagation();
+      // Sideways goes to the page, for a grid wider than the screen.
+      if (Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
+      event.preventDefault();
+      const cell = this.cellHeight();
+      const delta = event.deltaY * (event.deltaMode === 1 ? cell : event.deltaMode === 2 ? this.element.clientHeight : 1);
+      if (!delta) return;
+      const end = this.terminal.buffer.active.baseY * cell;
+      const notch = event.deltaMode !== 0 || (Math.abs(event.deltaY) >= 50 && Number.isInteger(event.deltaY));
+      if (notch) {
+        clearTimeout(wheelRest);
+        this.wheeling = false;
+        const from = this.wheelGlide ? wheelTarget : this.scrollPos;
+        wheelTarget = Math.min(end, Math.max(0, Math.round((from + delta) / cell) * cell));
+        if (wheelTarget === this.scrollPos) return;
+        this.animate(event.timeStamp, ease(wheelTarget - this.scrollPos));
+        this.wheelGlide = true;
+        return;
+      }
+      this.stopMotion();
+      this.wheeling = true;
+      this.scrollTo(this.scrollPos + delta);
+      clearTimeout(wheelRest);
+      wheelRest = setTimeout(() => {
+        this.wheeling = false;
+        if (!this.motionFrame) settle(performance.now());
+      }, 120);
+    }, { capture: true, passive: false });
+
     // xterm draws a scroll in its next animation frame; the shift is measured against what it drew.
     this.terminal.onRender(() => {
       const y = this.terminal.buffer.active.viewportY;
       this.drawnLine = y;
-      if (!touching && !this.motionFrame) {
+      if (!touching && !this.wheeling && !this.motionFrame) {
         // At rest the screen sits on xterm's own line.
         this.scrollLine = y;
         this.scrollPos = y * this.cell;
@@ -434,7 +538,7 @@ export class TerminalView {
     });
     this.terminal.onScroll(y => {
       if (y === this.scrollLine || this.realigning) return;
-      if ((touching || this.motionFrame) && y < this.terminal.buffer.active.baseY) {
+      if ((touching || this.wheeling || this.motionFrame) && y < this.terminal.buffer.active.baseY) {
         // A full scrollback dropped its oldest lines and xterm moved up to keep the same text: follow it.
         const lines = y - this.scrollLine;
         this.scrollLine = y;
@@ -527,6 +631,7 @@ export class TerminalView {
     cancelAnimationFrame(this.motionFrame);
     this.motionFrame = 0;
     this.flingV = 0;
+    this.wheelGlide = false;
     this.awaitRender = false;
   }
 

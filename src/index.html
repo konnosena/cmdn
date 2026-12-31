@@ -16,6 +16,8 @@
       <input id="address" aria-label="フォルダーのパス" placeholder="フォルダーのパス" autocomplete="off" spellcheck="false">
       <button id="address-go" class="icon-button" type="submit" aria-label="パスを開く" title="パスを開く"></button>
     </form>
+    <button id="pc-open" class="toolbar-button truncate" type="button" aria-haspopup="dialog" aria-controls="pc-dialog" hidden></button>
+    <button id="pc-switch" class="toolbar-button truncate" type="button" hidden></button>
     <div class="window-drag-space" data-tauri-drag-region></div>
     <div class="window-actions">
       <button type="button" data-window-action="minimize" aria-label="最小化" title="最小化"><span></span></button>
@@ -27,8 +29,20 @@
     <aside id="explorer" class="sidebar explorer" aria-label="エクスプローラー">
       <div id="folder-tree" class="sidebar-content"></div>
     </aside>
-    <aside class="sidebar workspaces" aria-label="開いているフォルダー">
-      <div id="workspace-list" class="sidebar-content"></div>
+    <aside id="workspaces" class="sidebar workspaces" aria-label="開いているフォルダー">
+      <div id="sidebar-views" class="view-switch" role="tablist" aria-label="表示">
+        <button id="show-folders" type="button" role="tab" aria-selected="true" aria-controls="workspace-list">フォルダー</button>
+        <button id="show-sessions" type="button" role="tab" aria-selected="false" aria-controls="session-view" tabindex="-1">セッション</button>
+      </div>
+      <div id="workspace-list" class="sidebar-content" role="tabpanel" aria-labelledby="show-folders"></div>
+      <div id="session-view" class="session-view" role="tabpanel" aria-labelledby="show-sessions" hidden>
+        <div class="session-search">
+          <span id="session-search-icon" class="session-search-icon"></span>
+          <input id="session-search" type="text" placeholder="検索" aria-label="セッションを検索" autocomplete="off" spellcheck="false">
+          <button id="session-search-clear" class="icon-button" type="button" title="検索をクリア" aria-label="検索をクリア" hidden></button>
+        </div>
+        <div id="session-list" class="sidebar-content session-list"></div>
+      </div>
     </aside>
     <section class="terminal-section" aria-label="コマンド プロンプト">
       <div id="cmd-tab-bar" class="cmd-tab-bar" hidden>
@@ -52,10 +66,25 @@
       </div>
     </section>
   </main>
+  <section id="pc-view" hidden aria-label="接続先のPC">
+    <aside class="sidebar">
+      <div class="pc-heading"><strong id="pc-name" class="truncate"></strong><button class="toolbar-button" id="pc-disconnect">切断</button></div>
+      <div class="sidebar-content" id="pc-folders"></div>
+    </aside>
+    <section class="terminal-section">
+      <div class="cmd-tab-bar">
+        <div class="cmd-tabs" id="pc-tabs"></div>
+        <button id="pc-add" class="new-tab-button" title="接続先にタブを追加" aria-label="接続先にタブを追加">＋</button>
+      </div>
+      <div id="pc-area"><div id="pc-terminal" hidden></div>
+        <div id="pc-empty"><span id="pc-message"></span><button class="toolbar-button" id="pc-start" hidden>起動</button></div>
+      </div>
+    </section>
+  </section>
   <div id="new-tab-menu" class="new-tab-menu" role="menu" aria-label="新しいタブ" tabindex="-1" hidden></div>
   <footer class="status-bar">
     <div id="notice" class="notice" role="status"></div>
-    <button id="remote-indicator" class="remote-indicator" type="button" hidden><span>スマホ接続中</span></button>
+    <button id="remote-indicator" class="remote-indicator" type="button" hidden><span>ブラウザー接続中</span></button>
     <div id="terminal-status" class="terminal-status"></div>
   </footer>
   <dialog id="terminal-appearance" aria-labelledby="terminal-appearance-title">
@@ -90,9 +119,83 @@
       </div>
     </form>
   </dialog>
-  <dialog id="remote-settings" aria-labelledby="remote-settings-title">
+  <dialog id="pc-approval" aria-labelledby="pc-check-title">
+    <h2 id="pc-check-title">端末の登録</h2>
+    <strong id="pc-request"></strong>
+    <p class="remote-note">心当たりがない場合は拒否してください。90秒で自動的に拒否します。</p>
+    <div class="appearance-actions">
+      <button id="pc-deny" class="toolbar-button" autofocus>拒否</button>
+      <button id="pc-allow" class="toolbar-button appearance-apply">登録する</button>
+    </div>
+  </dialog>
+  <dialog id="pc-dialog" class="settings-dialog" aria-labelledby="pc-title">
+    <div class="remote-header"><h2 id="pc-title">アプリから操作</h2></div>
+    <section id="pc-host" class="settings-section" aria-labelledby="pc-host-title">
+      <h3 id="pc-host-title" class="settings-section-title">このPCに接続してもらう</h3>
+      <div id="pc-host-actions" class="settings-actions">
+        <p id="pc-host-state" class="settings-state" hidden></p>
+        <select id="pc-address" aria-label="待ち受けるアドレス"></select>
+        <button id="pc-share" class="toolbar-button" type="button">端末を追加</button>
+        <button id="pc-wait" class="toolbar-button appearance-apply" type="button" hidden>待ち受けを開始</button>
+        <button id="pc-stop" class="toolbar-button" type="button" hidden>待ち受けを終了</button>
+      </div>
+      <div id="pc-invite-view" class="remote-code-view" hidden>
+        <img id="pc-qr" class="remote-qr" alt="招待のQRコード" width="168" height="168">
+        <div class="remote-code-details">
+          <div class="remote-url">
+            <input id="pc-code" type="password" readonly aria-label="招待">
+            <button id="pc-copy" class="toolbar-button" type="button">コピー</button>
+          </div>
+          <span id="pc-expiry" class="remote-expiry" aria-live="off"></span>
+          <span class="remote-note">Androidアプリで読み取るか、相手のPCのcmdnに貼り付けます。</span>
+        </div>
+      </div>
+      <div id="pc-allowed" class="remote-devices" hidden>
+        <h3 id="pc-peers-title">登録した端末</h3>
+        <ul id="pc-peers" aria-labelledby="pc-peers-title"></ul>
+      </div>
+      <label id="pc-expiry-row" class="remote-expiry-row" hidden>
+        <span>使っていない端末の登録を解除</span>
+        <select id="pc-days">
+          <option value="7">7日</option>
+          <option value="30">30日</option>
+          <option value="90">90日</option>
+        </select>
+      </label>
+    </section>
+    <section id="pc-client" class="settings-section" aria-labelledby="pc-client-title">
+      <h3 id="pc-client-title" class="settings-section-title">別のPCに接続する</h3>
+      <div id="pc-client-live" class="settings-actions" hidden>
+        <p id="pc-client-state" class="settings-state"></p>
+        <button id="pc-leave" class="toolbar-button" type="button">接続を切る</button>
+      </div>
+      <div id="pc-saved" class="remote-devices" hidden>
+        <ul id="pc-targets" aria-labelledby="pc-client-title"></ul>
+      </div>
+      <form id="pc-join" class="remote-url">
+        <input id="pc-invite" required autocomplete="off" spellcheck="false" placeholder="招待を貼り付け" maxlength="280" aria-label="招待">
+        <button id="pc-connect" class="toolbar-button appearance-apply">接続</button>
+      </form>
+    </section>
+    <div class="settings-more">
+      <details id="pc-audit">
+        <summary>接続履歴</summary>
+        <div id="pc-history"></div>
+      </details>
+      <details id="pc-panic">
+        <summary>緊急停止・全端末の登録解除</summary>
+        <p>すべての接続を切り、このPCの登録をすべて削除します。</p>
+        <button id="pc-emergency" type="button" class="toolbar-button">停止して全登録を解除</button>
+      </details>
+    </div>
+    <p id="pc-info" class="settings-info" role="status" hidden></p>
+    <div class="appearance-actions">
+      <button id="pc-close" class="toolbar-button" type="button">閉じる</button>
+    </div>
+  </dialog>
+  <dialog id="remote-settings" class="settings-dialog" aria-labelledby="remote-settings-title">
     <div class="remote-header">
-      <h2 id="remote-settings-title">スマホから操作</h2>
+      <h2 id="remote-settings-title">ブラウザーから操作</h2>
       <input id="remote-enabled" class="switch" type="checkbox" role="switch" aria-labelledby="remote-settings-title">
     </div>
     <p id="remote-state" class="remote-state" role="status" hidden></p>
@@ -111,6 +214,10 @@
         </div>
       </div>
     </div>
+    <div id="remote-devices-section" class="remote-devices" hidden>
+      <h3 id="remote-devices-title">登録した端末</h3>
+      <ul id="remote-devices" aria-labelledby="remote-devices-title"></ul>
+    </div>
     <label id="remote-expiry-row" class="remote-expiry-row" hidden>
       <span>使っていない端末の登録を解除</span>
       <select id="remote-expiry-days">
@@ -120,11 +227,7 @@
         <option value="none">無期限</option>
       </select>
     </label>
-    <div id="remote-devices-section" class="remote-devices" hidden>
-      <h3 id="remote-devices-title">登録した端末</h3>
-      <ul id="remote-devices" aria-labelledby="remote-devices-title"></ul>
-    </div>
-    <p class="remote-note">PCとスマホの両方にTailscaleが必要です</p>
+    <p class="remote-note">このPCとブラウザーを使う端末の両方にTailscaleが必要です。Androidアプリは「アプリから操作」で登録します。</p>
     <div class="appearance-actions">
       <button id="close-remote-settings" class="toolbar-button" type="button">閉じる</button>
     </div>

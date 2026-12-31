@@ -31,7 +31,8 @@ use tokio::sync::{Notify, broadcast};
 
 use crate::{
     Workspace,
-    terminal::{PaneActivity, Shell, TerminalEvent, Terminals},
+    sessions::{self, Session, Tool},
+    terminal::{Owner, PaneActivity, Shell, TerminalEvent, Terminals},
 };
 use auth::{PairError, Pairing};
 use push::Vapid;
@@ -53,6 +54,11 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// How long a redeemed pairing code leaves to register the passkey.
 const TICKET_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const MAX_PUSH: usize = 5;
+/// The most sessions sent to the phone or the Android app, the newest.
+const MAX_SESSIONS: usize = 1000;
+
+/// Lists this PC's sessions; tests give their own.
+pub type SessionSource = Arc<dyn Fn() -> Vec<Session> + Send + Sync>;
 
 /// How long to wait before starting again after attempt number `attempt`
 /// failed, or `None` when starting again is not wanted.
@@ -81,6 +87,7 @@ fn default_expiry() -> Option<u32> {
     DEFAULT_EXPIRY
 }
 
+// Settings from earlier builds may carry `security`; it is ignored.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Config {
@@ -195,7 +202,7 @@ pub struct PairingCode {
 
 #[derive(Clone)]
 enum Broadcast {
-    State(Arc<str>),
+    State,
     /// A device was removed; its sockets close with this message.
     Revoked(String, &'static str),
     Shutdown,
@@ -215,6 +222,7 @@ impl Running {
 }
 
 struct Inner {
+    windows: Option<tokio::sync::watch::Receiver<bool>>,
     config: Config,
     vapid: Option<Arc<Vapid>>,
     running: Option<Running>,
@@ -255,6 +263,12 @@ fn serve_ended(output: &str) -> String {
 }
 
 pub struct Remote {
+    phone_epoch: tokio::sync::watch::Sender<()>,
+    client: Mutex<Option<tokio::sync::mpsc::Sender<String>>>,
+    pc_approval: Mutex<Option<(String, tokio::sync::oneshot::Sender<bool>)>>,
+    // Serializes trust updates and invalidates in-flight registrations on emergency stop.
+    pc_store: Mutex<u64>,
+    pc: Mutex<Option<Arc<Notify>>>,
     profile: PathBuf,
     terminals: Terminals,
     emit: Emit,
@@ -264,6 +278,9 @@ pub struct Remote {
     web: Arc<web::Web>,
     lifecycle: tokio::sync::Mutex<()>,
     toast: OnceLock<Toast>,
+    sessions: Mutex<SessionSource>,
+    /// The name of each connected phone, browser or app, by the number it takes terminals with.
+    clients: Mutex<HashMap<u64, String>>,
 }
 
 fn now_ms() -> u64 {
@@ -282,10 +299,17 @@ impl Remote {
         config.devices.retain(|device| device.passkey.is_some());
         let stale = config.devices.len() != before;
         let remote = Arc::new(Self {
+            phone_epoch: tokio::sync::watch::channel(()).0,
+            client: Mutex::new(None),
+            pc_approval: Mutex::new(None),
+            pc_store: Mutex::new(0),
+            pc: Mutex::new(None),
+            clients: Mutex::new(HashMap::new()),
             profile,
             terminals,
             emit,
             inner: Mutex::new(Inner {
+                windows: None,
                 config,
                 vapid: None,
                 running: None,
@@ -306,6 +330,7 @@ impl Remote {
             web: Arc::new(web::Web::for_this_exe()),
             lifecycle: tokio::sync::Mutex::new(()),
             toast: OnceLock::new(),
+            sessions: Mutex::new(Arc::new(sessions::tab_sessions)),
         });
         if stale {
             let inner = remote.lock();
@@ -489,7 +514,7 @@ impl Remote {
         for id in expired {
             let _ = self.broadcast.send(Broadcast::Revoked(
                 id,
-                "このスマホの登録は期限切れになりました。",
+                "このデバイスの登録は期限切れになりました。",
             ));
         }
         self.notify_status();
@@ -680,6 +705,7 @@ impl Remote {
     }
 
     fn stop(&self) {
+        self.phone_epoch.send_replace(());
         let running = {
             let mut inner = self.lock();
             inner.pairing = None;
@@ -695,6 +721,10 @@ impl Remote {
     /// Stops serving when cmdn exits. A start in progress gives up on its own.
     pub fn shutdown(&self) {
         self.lock().closing = true;
+        self.client.lock().unwrap().take();
+        if let Some(stop) = self.pc.lock().unwrap().as_ref() {
+            stop.notify_one();
+        }
         self.stop();
     }
 
@@ -726,9 +756,10 @@ impl Remote {
     }
 
     pub fn pairing_code(&self) -> Result<PairingCode, String> {
+        let _guard = server::phone_guard(self)?;
         let mut inner = self.lock();
         let Some(running) = &inner.running else {
-            return Err("スマホから操作が有効になっていません。".into());
+            return Err("ブラウザーから操作が有効になっていません。".into());
         };
         let pairing = Pairing::new(Instant::now());
         let url = format!("{}#pair={}", running.url(), pairing.code());
@@ -755,46 +786,53 @@ impl Remote {
         };
         let _ = self.broadcast.send(Broadcast::Revoked(
             id.into(),
-            "このスマホの登録は削除されました。",
+            "このデバイスの登録は削除されました。",
         ));
         self.notify_status();
         saved.map(|()| self.status())
     }
 
     pub fn publish(&self, state: Value) {
-        let running = {
-            let mut inner = self.lock();
-            inner.published = state;
-            inner.running.is_some()
-        };
-        if running {
-            self.broadcast_state();
-        }
+        self.lock().published = state;
+        self.broadcast_state();
     }
 
+    /// The tabs to show, that this PC lists its sessions (protocol 3), and that
+    /// a client may take a terminal's size with `claim` and give it back with
+    /// `release` (protocol 4).
     fn state_message(&self) -> Arc<str> {
         let mut state = self.lock().published.clone();
         overlay_activity(&mut state, &self.terminals.activities());
-        Arc::from(json!({ "type": "state", "state": state }).to_string())
+        Arc::from(
+            json!({ "type": "state", "state": state, "sessions": true, "width": true }).to_string(),
+        )
     }
 
     fn broadcast_state(&self) {
         if self.broadcast.receiver_count() > 0 {
-            let _ = self.broadcast.send(Broadcast::State(self.state_message()));
+            let _ = self.broadcast.send(Broadcast::State);
         }
     }
 
     pub fn on_terminal_event(self: &Arc<Self>, event: TerminalEvent) {
         match event {
-            TerminalEvent::Size { id, size, owner } => (self.emit)(
-                "terminal-size",
-                json!({ "id": id, "cols": size.cols, "rows": size.rows, "owner": owner }),
-            ),
+            TerminalEvent::Size { id, size, owner } => {
+                let (owner, device) = match owner {
+                    Owner::Desktop => ("desktop", None),
+                    Owner::Remote(client) => {
+                        ("remote", self.clients.lock().unwrap().get(&client).cloned())
+                    }
+                };
+                (self.emit)(
+                    "terminal-size",
+                    json!({ "id": id, "cols": size.cols, "rows": size.rows, "owner": owner, "device": device }),
+                );
+            }
             TerminalEvent::Activity { id, from, to } => {
+                self.broadcast_state();
                 if self.lock().running.is_none() {
                     return;
                 }
-                self.broadcast_state();
                 match (from, to) {
                     (PaneActivity::Working, PaneActivity::Blocked) => {
                         self.notify(&id, "blocked", "入力を待っています");
@@ -839,6 +877,9 @@ impl Remote {
         }
         let (vapid, subscriptions, payload) = {
             let mut inner = self.lock();
+            if crate::pc_security::guard().is_err() {
+                return;
+            }
             let now = Instant::now();
             if inner
                 .last_push
@@ -953,10 +994,10 @@ impl Remote {
         Ok((ticket, id, name))
     }
 
-    /// Shows a Windows notification about a newly registered phone.
+    /// Shows a Windows notification about a newly registered browser.
     fn announce(&self, name: &str) {
         if let Some(toast) = self.toast.get().cloned() {
-            let body = format!("新しいスマホ「{name}」を登録しました");
+            let body = format!("ブラウザーから操作に「{name}」を登録しました");
             // A notification problem must never hold up registration.
             thread::spawn(move || toast(body));
         }
@@ -1041,6 +1082,59 @@ impl Remote {
             return Err("端末が見つかりません。");
         }
         (self.emit)("remote-start-pane", json!({ "pane": pane }));
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_session_source(&self, source: SessionSource) {
+        *self.sessions.lock().unwrap() = source;
+    }
+
+    /// The same scan as the session list in the middle pane.
+    async fn scan_sessions(&self) -> Vec<Session> {
+        let source = self.sessions.lock().unwrap().clone();
+        tokio::task::spawn_blocking(move || source())
+            .await
+            .unwrap_or_default()
+    }
+
+    /// The session list for the phone and the Android app, newest first.
+    async fn session_items(&self) -> Value {
+        let items = self.scan_sessions().await.into_iter().take(MAX_SESSIONS);
+        Value::Array(
+            items
+                .map(|session| {
+                    json!({
+                        "tool": session.tool,
+                        "id": session.id,
+                        "title": session.title,
+                        "folder": sessions::folder_name(&session.cwd),
+                        "path": session.cwd,
+                        "updated": session.updated,
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    /// Resumes a listed session as a click in the session list does. Only the
+    /// tool and the id come from the client: the folder is the one this PC's
+    /// own scan found for them.
+    async fn resume_session(&self, tool: Tool, id: &str) -> Result<(), &'static str> {
+        const MISSING: &str = "セッションが見つかりません。";
+        let id = tool.session_id(id).ok_or(MISSING)?;
+        let session = self
+            .scan_sessions()
+            .await
+            .into_iter()
+            .find(|session| {
+                session.tool == tool && tool.session_id(&session.id).as_deref() == Some(&*id)
+            })
+            .ok_or(MISSING)?;
+        (self.emit)(
+            "remote-resume-session",
+            json!({ "tool": tool, "id": session.id, "cwd": session.cwd }),
+        );
         Ok(())
     }
 }
@@ -1149,7 +1243,7 @@ fn device_name(name: &str) -> String {
         .collect();
     let name: String = name.trim().chars().take(MAX_NAME).collect();
     match name.trim_end() {
-        "" => "スマホ".into(),
+        "" => "ブラウザー".into(),
         name => name.into(),
     }
 }
@@ -1206,6 +1300,136 @@ pub fn remote_set_expiry(
 #[tauri::command]
 pub fn remote_publish(workspace: State<'_, Workspace>, state: Value) {
     workspace.remote.publish(state);
+}
+
+#[tauri::command]
+pub fn pc_addresses() -> Result<Vec<std::net::Ipv4Addr>, String> {
+    server::pc::addresses()
+}
+
+#[tauri::command]
+pub fn pc_qr(invitation: String) -> Result<String, String> {
+    qr_svg(&invitation)
+}
+
+#[tauri::command]
+pub fn pc_copy(invitation: String) -> Result<(), String> {
+    use arboard::SetExtWindows;
+    arboard::Clipboard::new()
+        .and_then(|mut clipboard| clipboard.set().exclude_from_monitoring().text(invitation))
+        .map_err(|_| "招待をコピーできませんでした。".into())
+}
+
+impl Remote {
+    async fn emergency(&self) -> Result<(), String> {
+        self.client.lock().unwrap().take();
+        self.pc_approval.lock().unwrap().take();
+        if let Some(stop) = self.pc.lock().unwrap().as_ref() {
+            stop.notify_one();
+        }
+        let pcs = server::pc::clear_trust(self);
+        let _lifecycle = self.lifecycle.lock().await;
+        let phones = {
+            let mut inner = self.lock();
+            inner.config.enabled = false;
+            inner.config.devices.clear();
+            inner.pairing = None;
+            inner.pending.clear();
+            inner.unlock.clear();
+            self.save(&inner.config)
+        };
+        self.stop();
+        self.notify_status();
+        pcs.and(phones)
+            .map_err(|e| format!("共有は停止しましたが、登録解除を保存できませんでした。{e}"))
+    }
+}
+
+#[tauri::command]
+pub async fn pc_emergency(workspace: State<'_, Workspace>) -> Result<(), String> {
+    workspace.remote.emergency().await
+}
+
+#[tauri::command]
+pub fn pc_history(workspace: State<'_, Workspace>) -> Result<Vec<Value>, String> {
+    server::pc::history(&workspace.remote)
+}
+
+#[tauri::command]
+pub fn pc_approve(workspace: State<'_, Workspace>, id: String, allow: bool) -> Result<(), String> {
+    let mut pending = workspace.remote.pc_approval.lock().unwrap();
+    let Some((_, tx)) = pending.take_if(|(token, _)| token == &id) else {
+        return Err("この承認依頼は無効です。".into());
+    };
+    tx.send(allow).map_err(|_| "承認期限が切れました。".into())
+}
+
+#[tauri::command]
+pub fn pc_devices(workspace: State<'_, Workspace>) -> Result<Value, String> {
+    server::pc::devices(&workspace.remote)
+}
+
+#[tauri::command]
+pub fn pc_forget(workspace: State<'_, Workspace>, id: String) -> Result<(), String> {
+    server::pc::forget(&workspace.remote, &id)
+}
+
+/// Days without use after which a device registered with this PC is removed.
+#[tauri::command]
+pub fn pc_set_expiry(workspace: State<'_, Workspace>, days: u32) -> Result<Value, String> {
+    server::pc::set_days(&workspace.remote, days)?;
+    server::pc::devices(&workspace.remote)
+}
+
+#[tauri::command]
+pub async fn pc_share(
+    workspace: State<'_, Workspace>,
+    address: std::net::Ipv4Addr,
+    mode: String,
+) -> Result<String, String> {
+    server::pc::start(workspace.remote.clone(), address, &mode).await
+}
+
+#[tauri::command]
+pub async fn pc_connect(
+    window: tauri::WebviewWindow,
+    workspace: State<'_, Workspace>,
+    invitation: String,
+    saved: Option<String>,
+    output: tauri::ipc::Channel,
+) -> Result<(), String> {
+    let mut guard = crate::pc_security::guard()?;
+    let watch = guard.clone();
+    tokio::select! {
+        biased;
+        _=guard.changed()=>Err("Windows がロックされたため接続を中止しました。".into()),
+        result=server::pc::connect(workspace.remote.clone(), invitation, saved, output,window,watch)=>result,
+    }
+}
+
+#[tauri::command]
+pub fn pc_send(workspace: State<'_, Workspace>, message: String) -> Result<(), String> {
+    workspace
+        .remote
+        .client
+        .lock()
+        .unwrap()
+        .as_ref()
+        .ok_or("未接続です")?
+        .try_send(message)
+        .map_err(|_| "送信できませんでした".into())
+}
+
+#[tauri::command]
+pub fn pc_disconnect(workspace: State<'_, Workspace>) {
+    workspace.remote.client.lock().unwrap().take();
+}
+
+#[tauri::command]
+pub fn pc_stop(workspace: State<'_, Workspace>) {
+    if let Some(stop) = workspace.remote.pc.lock().unwrap().as_ref() {
+        stop.notify_one();
+    }
 }
 
 #[cfg(test)]

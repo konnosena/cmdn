@@ -1,12 +1,19 @@
 import { icon } from '../icons.js';
 import { formatDroppedPaths } from '../shell-paths.js';
 import { Connection } from './connection.js';
-import { applyPageTheme, loadDisplay, saveDisplay, spacings, terminalDisplay, textSizes, themes } from './display.js';
+import { applyPageTheme, loadDisplay, saveDisplay, spacings, terminalDisplay, textSizes, themes, widths } from './display.js';
+import { groupOf, matchSessions, relativeTime, sessionItems, sessionKey, toolLabel } from './sessions.js';
 import { TerminalView } from './term-view.js';
 
 // Not a secret: only picks the first screen's wording. The passkey is the device's identity.
 const registeredKey = 'cmdn-remote-registered';
 const enterKey = 'cmdn-remote-enter';
+// The list shows folders or sessions; the wide layout may show the text box under the terminal.
+const viewKey = 'cmdn-remote-view';
+const wideInputKey = 'cmdn-remote-wide-input';
+const sessionPollMs = 30 * 1000;
+const sessionLoadingDelay = 300;
+const resumingText = 'セッションを開いています…';
 const shellLabels = { cmd: 'cmd', powershell: 'PowerShell', wsl: 'WSL' };
 const activityLabels = { working: '処理中', blocked: '応答待ち', ready: '入力待ち' };
 const uploadTypes = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/heic'];
@@ -22,7 +29,7 @@ const resumeKey = 'cmdn-remote-resume';
 const lockReasons = {
   idle: 'しばらく使われていなかったためロックしました',
   session: 'もう一度ロックを解除してください',
-  revoked: 'このスマホの登録が解除されたか、期限が切れました',
+  revoked: 'このデバイスの登録が解除されたか、期限が切れました',
 };
 const extraShapes = {
   back: '<path d="m15 6-6 6 6 6"/>',
@@ -33,6 +40,7 @@ const extraShapes = {
   keyboard: '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M18 13h.01M8 16h8"/>',
   display: '<path d="m3 17 4.5-10 4.5 10M4.6 13.5h5.8"/><path d="M15 17v-3.6a2.6 2.6 0 0 1 5.2 0V17m0-2.2h-5"/>',
   check: '<path d="M20 6 9 17l-5-5"/>',
+  textbox: '<rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7.5 9.5v5"/>',
 };
 
 function svg(name) {
@@ -89,13 +97,37 @@ const app = {
   enter: localStorage.getItem(enterKey) !== 'off',
   natural: null,
   sentNatural: '',
-  // Panes the user brought on screen (opened, started, returned to): claim the PTY size once after the next resize.
+  // Panes the user brought on screen (opened, started, returned to): take their width once attached.
   claimOnAttach: new Set(),
+  // The PC lets a client take a pane's width (state.width, protocol 4).
+  widthSupported: false,
   drafts: new Map(),
-  // Text size, line spacing and theme on this phone (display.js).
+  // Text size, line spacing and theme on this device (display.js).
   display: loadDisplay(),
+  // The PC lists its sessions (state.sessions); a cmdn without the session list sends no flag.
+  sessionsSupported: false,
+  view: localStorage.getItem(viewKey) === 'sessions' ? 'sessions' : 'folders',
+  // The last list the PC sent, undefined until the first one.
+  sessions: undefined,
+  sessionsAsked: 0,
+  sessionsShown: false,
+  sessionTimer: 0,
+  // A session the user picked, until its pane shows in a state: { key, known, until }.
+  pendingResume: null,
+  wideInput: localStorage.getItem(wideInputKey) === 'on',
 };
 applyPageTheme(app.display);
+
+// --- layout -------------------------------------------------------------------
+
+// A PC's browser, or a tablet held sideways: the list and the terminal side by side.
+const wideQuery = window.matchMedia('(min-width: 900px)');
+const coarseQuery = window.matchMedia('(pointer: coarse)');
+const isWide = () => wideQuery.matches;
+const listVisible = () => isWide() || !app.paneId;
+for (const query of [wideQuery, coarseQuery]) {
+  query.addEventListener('change', () => { if (app.session && app.screen === 'main') render(); });
+}
 
 const root = document.getElementById('app');
 const toastElement = el('div', { class: 'toast', role: 'status', hidden: true });
@@ -179,9 +211,14 @@ function connect() {
       }
     },
     onStatus: (status, error = '') => {
+      // Disconnecting gave the width back; attaching again on screen takes it again.
+      if (status === 'online' && app.status !== 'online' && app.paneId && document.visibilityState === 'visible') {
+        app.claimOnAttach.add(app.paneId);
+      }
       app.status = status;
       app.statusError = error;
       if (status === 'online') void checkVersion();
+      if (status === 'online' && app.sessionsShown) requestSessions();
       if (status !== 'online') {
         app.attachedPane = null;
         app.receivingPane = null;
@@ -217,7 +254,14 @@ function handleMessage(message) {
   switch (message.type) {
     case 'state':
       app.state = message.state || { workspaces: [] };
+      app.sessionsSupported = message.sessions === true;
+      app.widthSupported = message.width === true;
       handleState();
+      break;
+    case 'sessions':
+      app.sessions = sessionItems(message.items);
+      if (listScreen && listVisible() && listTouchHeld()) listTouch.pending = true;
+      else if (app.screen === 'main') render();
       break;
     case 'attached':
       app.receivingPane = message.pane;
@@ -239,9 +283,17 @@ function handleMessage(message) {
       app.claimOnAttach.delete(message.pane);
       break;
     case 'error':
+      // A session that cannot be resumed is answered with an error; nothing will open for it.
+      app.pendingResume = null;
       if (!message.reauth) toast(message.message || 'エラーが発生しました', 'error');
       break;
   }
+}
+
+// The session a pane resumes, as the PC marks it while the session runs there.
+function paneSession(pane) {
+  const session = pane.session;
+  return typeof session?.tool === 'string' && typeof session.id === 'string' ? sessionKey(session) : '';
 }
 
 function handleState() {
@@ -261,7 +313,22 @@ function handleState() {
     }
     if (Date.now() > until) app.pendingOpen = null;
   }
-  if (!app.paneId && listTouchHeld()) {
+  if (app.pendingResume) {
+    // The session's running pane, which the PC brought forward, or the one it opened for it.
+    const { key, known, until } = app.pendingResume;
+    const found = [...allPanes()].find(({ pane }) => paneSession(pane) === key && (pane.running || !known.has(pane.id)));
+    if (found) {
+      app.pendingResume = null;
+      if (toastElement.textContent === resumingText) toastElement.hidden = true;
+      if (app.paneId !== found.pane.id) {
+        openPane(found.pane.id, true);
+        return;
+      }
+    } else if (Date.now() > until) {
+      app.pendingResume = null;
+    }
+  }
+  if (listVisible() && listTouchHeld()) {
     listTouch.pending = true;
     return;
   }
@@ -291,11 +358,19 @@ function route() {
   setPane(pane || null);
 }
 
-function openPane(id) {
-  if (app.paneId === id) return;
+// focus: the user picked it, so on a PC's keyboard typing goes to it.
+function openPane(id, focus = false) {
+  const focusTerminal = () => { if (focus && isWide() && !coarseQuery.matches) terminalView.focus(); };
+  if (app.paneId === id) {
+    focusTerminal();
+    return;
+  }
   app.claimOnAttach.add(id);
-  history.pushState({ fromList: true }, '', `#pane=${encodeURIComponent(id)}`);
+  // Side by side, the list stays in view: moving between panes is not a step back.
+  if (isWide()) history.replaceState(null, '', `#pane=${encodeURIComponent(id)}`);
+  else history.pushState({ fromList: true }, '', `#pane=${encodeURIComponent(id)}`);
   setPane(id);
+  focusTerminal();
 }
 
 function goBack() {
@@ -347,16 +422,33 @@ function syncAttach() {
 }
 let attachTimer = 0;
 
+// cmdの幅 is スマホに合わせる and the PC can hand the width over.
+function takesWidth() {
+  return app.display.width === 'phone' && app.widthSupported;
+}
+
+// The pane's PTY takes this screen's size: a queued claim takes the pane, otherwise a new size goes out, which the
+// PC applies only while this device has the pane. A claim goes out even when the size is unchanged: the PC may have
+// taken the pane back since.
 function sendNaturalSize() {
-  if (!app.natural || !app.attachedPane) return;
-  const key = `${app.attachedPane}:${app.natural.cols}x${app.natural.rows}`;
-  // A queued claim goes out even when the size is unchanged: the desktop may have taken it back since.
-  if (key === app.sentNatural && !app.claimOnAttach.has(app.attachedPane)) return;
-  if (!send({ type: 'resize', pane: app.attachedPane, ...app.natural })) return;
-  app.sentNatural = key;
-  if (app.claimOnAttach.delete(app.attachedPane)) {
-    send({ type: 'input', pane: app.attachedPane, data: '', claim: true });
+  clearTimeout(naturalTimer);
+  naturalTimer = 0;
+  const pane = app.attachedPane;
+  if (!app.natural || !pane || !takesWidth()) return;
+  const key = `${pane}:${app.natural.cols}x${app.natural.rows}`;
+  if (app.claimOnAttach.has(pane) && document.visibilityState === 'visible') {
+    if (!send({ type: 'claim', pane, ...app.natural })) return;
+    app.claimOnAttach.delete(pane);
+    app.sentNatural = key;
+    return;
   }
+  if (key === app.sentNatural || !send({ type: 'resize', pane, ...app.natural })) return;
+  app.sentNatural = key;
+}
+
+// In the background the PC gets the width back, until this screen is used again.
+function releaseWidth() {
+  if (app.attachedPane && takesWidth()) send({ type: 'release', pane: app.attachedPane });
 }
 
 // --- pairing ----------------------------------------------------------------
@@ -364,9 +456,13 @@ function sendNaturalSize() {
 function defaultDeviceName() {
   const agent = navigator.userAgent;
   if (/iPhone/.test(agent)) return 'iPhone';
-  if (/iPad|Macintosh.*Mobile/.test(agent)) return 'iPad';
+  if (/iPad|Macintosh.*Mobile/.test(agent) || (/Macintosh/.test(agent) && navigator.maxTouchPoints > 1)) return 'iPad';
   if (/Android/.test(agent)) return 'Android';
-  return 'ブラウザ';
+  if (/Windows/.test(agent)) return 'Windows PC';
+  if (/Macintosh/.test(agent)) return 'Mac';
+  if (/CrOS/.test(agent)) return 'Chromebook';
+  if (/Linux/.test(agent)) return 'Linux PC';
+  return 'ブラウザー';
 }
 
 function showPairing(reason = '') {
@@ -391,6 +487,7 @@ function showPairing(reason = '') {
       error.textContent = '';
       submit.disabled = true;
       try {
+        submit.textContent = 'PCで登録を承認してください…';
         const response = await fetch('/api/pair', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -409,6 +506,7 @@ function showPairing(reason = '') {
         error.textContent = 'PCに接続できません';
       } finally {
         submit.disabled = false;
+        submit.textContent = '登録';
       }
     },
   },
@@ -421,7 +519,7 @@ function showPairing(reason = '') {
   root.replaceChildren(el('main', { class: 'pair-screen' },
     el('img', { class: 'pair-logo', src: 'icon-192.png', alt: '' }),
     el('h1', {}, 'cmdn'),
-    el('p', { class: 'pair-hint' }, 'PCのcmdnで「スマホから操作」を開き、ペアリングコードを表示してください。'),
+    el('p', { class: 'pair-hint' }, 'PCのcmdnで「ブラウザーから操作」を開き、ペアリングコードを表示してください。'),
     form,
     button({ class: 'text-button forget', onclick: () => showLock() }, '登録済みのパスキーで解除')));
   if (placeUpdateBar(root.firstChild)) return;
@@ -455,6 +553,12 @@ function dropSession() {
   app.starting.clear();
   app.pendingOpen = null;
   app.claimOnAttach.clear();
+  app.sessionsSupported = false;
+  app.sessions = undefined;
+  app.sessionsAsked = 0;
+  app.pendingResume = null;
+  showSessions(false);
+  if (listScreen) listScreen.search.value = '';
   terminalView.clear();
 }
 
@@ -491,8 +595,8 @@ function showLock(reason = '') {
 function showCreatePasskey(ticket) {
   app.ticket = ticket;
   showPasskeyScreen('create', {
-    title: 'このスマホでパスキーを作成',
-    hint: '次回からはFace IDや指紋だけで開けます',
+    title: 'パスキーを作成',
+    hint: '次回からは顔認証・指紋・PINだけで開けます',
     label: 'パスキーを作成',
     link: 'ペアリングをやり直す',
   });
@@ -531,15 +635,16 @@ function showMessage(ui, text) {
 
 async function checkPasskeySupport(ui) {
   if (!window.PublicKeyCredential || !navigator.credentials) {
-    showMessage(ui, 'このブラウザではパスキーを使えません。iPhoneはSafari、AndroidはChromeで開いてください');
+    showMessage(ui, 'このブラウザーではパスキーを使えません。iPhoneはSafari、AndroidとPCはChromeかEdgeで開いてください');
     ui.action.disabled = true;
     ui.unsupported = true;
     return false;
   }
-  if (ui.kind === 'create') {
+  // A PC without Windows Hello or Touch ID can still keep the passkey on a phone, through the QR code it shows.
+  if (ui.kind === 'create' && coarseQuery.matches) {
     let available = false;
     try { available = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(); } catch {}
-    if (!available) showMessage(ui, 'このスマホでFace ID・指紋・パスコードのいずれかを設定してください');
+    if (!available) showMessage(ui, 'このデバイスで顔認証・指紋・パスコードのいずれかを設定してください');
   }
   return true;
 }
@@ -588,7 +693,7 @@ function handlePasskeyStatus(ui, status, data) {
   if (status === 401 && (ui.kind === 'create' || data.unknownCredential)) {
     showPairing(typeof data.error === 'string' ? data.error
       : ui.kind === 'create' ? 'ペアリングの有効期限が切れました。もう一度コードを入力してください'
-        : 'このスマホの登録は解除されています。PCで新しいペアリングコードを表示してください。');
+        : 'このデバイスの登録は解除されています。PCで新しいペアリングコードを表示してください。');
     return true;
   }
   if (status === 429) {
@@ -659,7 +764,7 @@ function ceremonyErrorText(kind, error) {
   // Cancelled, timed out, or no matching passkey on this phone.
   if (error?.name === 'NotAllowedError') return `${kind === 'create' ? '作成' : '解除'}できませんでした。もう一度お試しください`;
   if (error?.name === 'SecurityError') return 'このアドレスではパスキーを使えません。PCに表示されたQRコードから開いてください';
-  if (error?.name === 'InvalidStateError' && kind === 'create') return 'このスマホのパスキーは作成済みです';
+  if (error?.name === 'InvalidStateError' && kind === 'create') return 'このデバイスのパスキーは作成済みです';
   return `${failed} (${error?.name || 'Error'})`;
 }
 
@@ -712,8 +817,10 @@ function noteShown(restored) {
 
 // Registered before any Connection so a stale session is dropped before it tries to reconnect.
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden') noteHidden();
-  else {
+  if (document.visibilityState === 'hidden') {
+    noteHidden();
+    releaseWidth();
+  } else {
     noteShown(false);
     void checkVersion();
     // Coming back to the open terminal takes the size; after a reconnect the claim waits for the re-attach.
@@ -721,9 +828,13 @@ document.addEventListener('visibilitychange', () => {
       app.claimOnAttach.add(app.paneId);
       scheduleNaturalSize();
     }
+    if (app.sessionsShown) requestSessions();
   }
 });
-window.addEventListener('pagehide', noteHidden);
+window.addEventListener('pagehide', () => {
+  noteHidden();
+  releaseWidth();
+});
 window.addEventListener('pageshow', event => {
   if (!event.persisted) return;
   noteShown(true);
@@ -856,26 +967,123 @@ function trackListTouch(body) {
   for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) body.addEventListener(type, touch, { passive: true });
 }
 
+function buildListScreen() {
+  const tab = (view, label) => button({
+    class: 'segment', role: 'tab', 'aria-controls': 'list-body',
+    onclick: () => setView(view),
+    onkeydown: event => {
+      const next = { ArrowLeft: 'folders', ArrowRight: 'sessions', Home: 'folders', End: 'sessions' }[event.key];
+      if (!next) return;
+      event.preventDefault();
+      setView(next);
+      listScreen.tabs[next].focus();
+    },
+  }, label);
+  listScreen = {
+    status: el('div', { class: 'conn-status', role: 'status' }),
+    body: el('div', { class: 'list-body', id: 'list-body' }),
+    bell: button({ class: 'icon-button', 'aria-label': '通知', title: '通知', onclick: togglePush }, svg('bell')),
+    newTab: button({ class: 'icon-button', 'aria-label': '新しいタブ', title: '新しいタブ', onclick: () => showNewTab() }, svg('plus')),
+    title: el('h1', { class: 'top-title' }, 'cmdn'),
+    tabs: { folders: tab('folders', 'フォルダー'), sessions: tab('sessions', 'セッション') },
+    search: el('input', {
+      class: 'session-search-input', type: 'search', placeholder: '検索', 'aria-label': 'セッションを検索',
+      autocomplete: 'off', autocapitalize: 'off', spellcheck: false, enterkeyhint: 'search',
+    }),
+    clear: button({ class: 'icon-button', 'aria-label': '検索をクリア', title: '検索をクリア', hidden: true }, svg('close')),
+    // Each view's own scroll position, kept while the other is shown or the list is hidden.
+    scroll: { folders: 0, sessions: 0 },
+    reshown: false,
+    showing: '',
+    rendered: '',
+  };
+  const { search, clear } = listScreen;
+  const clearSearch = () => {
+    search.value = '';
+    renderList();
+    search.focus();
+  };
+  search.addEventListener('input', () => renderList());
+  search.addEventListener('keydown', event => {
+    if (event.isComposing) return;
+    if (event.key === 'Escape' && search.value) {
+      event.preventDefault();
+      clearSearch();
+    } else if (event.key === 'Enter') {
+      // Closes the on-screen keyboard; the results are already on screen.
+      event.preventDefault();
+      if (coarseQuery.matches) search.blur();
+      else listScreen.body.querySelector('.session-row')?.focus();
+    }
+  });
+  clear.addEventListener('click', clearSearch);
+  listScreen.switcher = el('div', { class: 'segmented view-switch', role: 'tablist', 'aria-label': '一覧' },
+    listScreen.tabs.folders, listScreen.tabs.sessions);
+  listScreen.searchBar = el('div', { class: 'session-search' }, svg('search'), search, clear);
+  listScreen.element = el('div', { class: 'screen list-screen' },
+    el('header', { class: 'top-bar' },
+      listScreen.title,
+      listScreen.switcher,
+      displayButton(),
+      listScreen.bell,
+      listScreen.newTab),
+    listScreen.status,
+    listScreen.searchBar,
+    listScreen.body);
+  trackListTouch(listScreen.body);
+  void updateBell();
+}
+
+// The view on screen: sessions only when the PC lists them.
+function currentView() {
+  return app.sessionsSupported && app.view === 'sessions' ? 'sessions' : 'folders';
+}
+
+function setView(view) {
+  if (app.view === view) return;
+  app.view = view;
+  try { localStorage.setItem(viewKey, view); } catch { /* storage full or blocked: the choice lasts until reload */ }
+  render();
+}
+
 function renderList() {
-  if (!listScreen) {
-    listScreen = {
-      status: el('div', { class: 'conn-status', role: 'status' }),
-      body: el('div', { class: 'list-body' }),
-      bell: button({ class: 'icon-button', 'aria-label': '通知', title: '通知', onclick: togglePush }, svg('bell')),
-    };
-    listScreen.element = el('div', { class: 'screen list-screen' },
-      el('header', { class: 'top-bar' },
-        el('h1', { class: 'top-title' }, 'cmdn'),
-        displayButton(),
-        listScreen.bell,
-        button({ class: 'icon-button', 'aria-label': '新しいタブ', title: '新しいタブ', onclick: () => showNewTab() }, svg('plus'))),
-      listScreen.status,
-      listScreen.body);
-    trackListTouch(listScreen.body);
-    void updateBell();
+  const view = currentView();
+  const { body } = listScreen;
+  // A view switched in, or a list shown again, goes back to where it was scrolled.
+  let restore = listScreen.reshown;
+  listScreen.reshown = false;
+  if (listScreen.showing !== view) {
+    if (listScreen.showing && !restore) listScreen.scroll[listScreen.showing] = body.scrollTop;
+    listScreen.showing = view;
+    listScreen.rendered = '';
+    restore = true;
   }
-  if (root.firstChild !== listScreen.element) root.replaceChildren(listScreen.element);
   const workspaces = sortedWorkspaces();
+  listScreen.newTab.hidden = !workspaces.some(w => w.canAdd !== false);
+  listScreen.title.hidden = app.sessionsSupported;
+  listScreen.switcher.hidden = !app.sessionsSupported;
+  for (const [name, tab] of Object.entries(listScreen.tabs)) {
+    tab.setAttribute('aria-selected', String(name === view));
+    tab.tabIndex = name === view ? 0 : -1;
+  }
+  listScreen.searchBar.hidden = view !== 'sessions';
+  listScreen.clear.hidden = !listScreen.search.value;
+  body.setAttribute('role', app.sessionsSupported ? 'tabpanel' : 'region');
+  body.setAttribute('aria-label', view === 'sessions' ? 'セッション' : 'フォルダー');
+  if (view === 'sessions') renderSessionRows();
+  else renderFolders(workspaces);
+  if (restore) body.scrollTop = listScreen.scroll[view];
+}
+
+// The lock and the versions end both lists.
+function listFooter() {
+  return [
+    button({ class: 'text-button forget', onclick: () => lock() }, 'ロックする'),
+    el('p', { class: 'version-line' }, [`cmdn ${packageVersion}`.trim(), webVersion].filter(Boolean).join(' · ')),
+  ];
+}
+
+function renderFolders(workspaces) {
   const collapsed = loadCollapsed();
   const groups = workspaces.map((workspace, index) => {
     const closed = collapsed.includes(workspace.path);
@@ -900,9 +1108,7 @@ function renderList() {
   });
   if (!app.state) groups.push(el('p', { class: 'empty' }, '接続しています…'));
   else if (!workspaces.length) groups.push(el('p', { class: 'empty' }, 'PCのcmdnで開いているフォルダーはありません'));
-  groups.push(button({ class: 'text-button forget', onclick: () => lock() }, 'ロックする'));
-  groups.push(el('p', { class: 'version-line' }, [`cmdn ${packageVersion}`.trim(), webVersion].filter(Boolean).join(' · ')));
-  listScreen.body.replaceChildren(...groups);
+  listScreen.body.replaceChildren(...groups, ...listFooter());
 }
 
 function renderTab(workspace, tab, index) {
@@ -917,9 +1123,11 @@ function renderTab(workspace, tab, index) {
 
 function paneRow({ pane }, label, nested = false) {
   const starting = app.starting.has(pane.id);
-  const open = () => openPane(pane.id);
-  return el('div', { class: `pane-row${nested ? ' is-nested' : ''}` },
-    button({ class: 'pane-open', onclick: open },
+  const open = () => openPane(pane.id, true);
+  // Side by side, the pane in the terminal is marked in the list.
+  const current = isWide() && pane.id === app.paneId;
+  return el('div', { class: `pane-row${nested ? ' is-nested' : ''}${current ? ' is-current' : ''}` },
+    button({ class: 'pane-open', onclick: open, ...(current ? { 'aria-current': 'true' } : {}) },
       shellIcon(pane.shell),
       el('span', { class: 'pane-label truncate' }, label),
       activityBadge(pane.activity)),
@@ -928,6 +1136,98 @@ function paneRow({ pane }, label, nested = false) {
       disabled: starting,
       onclick: () => { startPane(pane.id); open(); },
     }, starting ? '起動中…' : '起動'));
+}
+
+// --- sessions -----------------------------------------------------------------
+
+// Asked for when the list comes into view and every 30 s while it stays there.
+function showSessions(shown) {
+  if (shown === app.sessionsShown) return;
+  app.sessionsShown = shown;
+  clearInterval(app.sessionTimer);
+  app.sessionTimer = 0;
+  if (!shown) return;
+  requestSessions();
+  app.sessionTimer = setInterval(() => {
+    if (document.visibilityState === 'visible') requestSessions();
+  }, sessionPollMs);
+}
+
+function requestSessions() {
+  if (!app.sessionsShown || app.status !== 'online' || !send({ type: 'sessions' })) return;
+  if (app.sessions !== undefined || app.sessionsAsked) return;
+  // Only a slow first answer shows that it is loading.
+  app.sessionsAsked = Date.now();
+  setTimeout(() => { if (app.sessions === undefined && app.screen === 'main') render(); }, sessionLoadingDelay + 20);
+}
+
+function renderSessionRows() {
+  const { body } = listScreen;
+  const now = Date.now();
+  if (app.sessions === undefined) {
+    const slow = app.sessionsAsked && now - app.sessionsAsked >= sessionLoadingDelay;
+    const text = !app.state ? '接続しています…' : slow ? '読み込み中…' : '';
+    const signature = `loading:${text}`;
+    if (listScreen.rendered === signature) return;
+    listScreen.rendered = signature;
+    body.replaceChildren(...(text ? [el('p', { class: 'empty' }, text)] : []));
+    return;
+  }
+  const shown = matchSessions(app.sessions, listScreen.search.value);
+  // Skip the work while nothing on screen would change; the times move on each minute.
+  const signature = JSON.stringify([Math.floor(now / 60_000), listScreen.search.value, shown]);
+  if (signature === listScreen.rendered) return;
+  listScreen.rendered = signature;
+  const content = [];
+  let section = null;
+  let group = '';
+  for (const item of shown) {
+    const name = groupOf(item.updated, now);
+    if (name !== group) {
+      group = name;
+      section = el('section', { class: 'session-group', 'aria-label': name }, el('h2', { class: 'session-group-title' }, name));
+      content.push(section);
+    }
+    section.append(sessionRow(item, now));
+  }
+  if (!shown.length) content.push(el('p', { class: 'empty' }, 'セッションはありません'));
+  body.replaceChildren(...content, ...listFooter());
+}
+
+function sessionRow(item, now) {
+  const tool = toolLabel(item.tool);
+  const time = relativeTime(item.updated, now);
+  const folder = item.folder || item.path;
+  return button({
+    class: 'session-row',
+    title: `${item.title}\n${item.path}`,
+    'aria-label': `${item.title}、${folder}、${tool}、${time}`,
+    onclick: () => resumeSession(item),
+  },
+    el('span', { class: 'session-title truncate' }, item.title),
+    el('span', { class: 'session-meta', 'aria-hidden': 'true' },
+      el('span', { class: 'session-folder truncate' }, folder),
+      el('span', { class: 'session-tool', 'data-tool': item.tool }, tool),
+      el('span', { class: 'session-time' }, time)));
+}
+
+// The PC opens the session's folder if needed and resumes it in a new tab, or brings its running tab forward.
+function resumeSession(item) {
+  if (!send({ type: 'resume-session', tool: item.tool, id: item.id })) {
+    toast('PCに接続していません', 'error');
+    return;
+  }
+  // The on-screen keyboard would stay over the terminal.
+  if (coarseQuery.matches) document.activeElement?.blur?.();
+  const key = sessionKey(item);
+  const running = [...allPanes()].find(({ pane }) => paneSession(pane) === key && pane.running);
+  if (running) {
+    app.pendingResume = null;
+    openPane(running.pane.id, true);
+    return;
+  }
+  app.pendingResume = { key, known: new Set([...allPanes()].map(entry => entry.pane.id)), until: Date.now() + 20000 };
+  toast(resumingText);
 }
 
 function startPane(id) {
@@ -956,9 +1256,9 @@ function renderStatus() {
 // --- new tab ----------------------------------------------------------------
 
 function showNewTab() {
-  const workspaces = sortedWorkspaces();
+  const workspaces = sortedWorkspaces().filter(w => w.canAdd !== false);
   const current = app.paneId && findPane(app.paneId)?.workspace.path;
-  let selected = current || app.state?.activeWorkspace || app.state?.workspaces?.[0]?.path;
+  let selected = [current, app.state?.activeWorkspace].find(path => workspaces.some(w => w.path === path)) || workspaces[0]?.path;
   const close = () => sheet.remove();
   const list = el('div', { class: 'sheet-list', role: 'radiogroup', 'aria-label': 'フォルダー' });
   const renderChoices = () => list.replaceChildren(...workspaces.map(workspace => button({
@@ -1003,10 +1303,16 @@ function displayButton() {
 
 function setDisplay(key, id) {
   if (app.display[key] === id) return;
+  if (key === 'width' && id === 'pc') releaseWidth();
   app.display = { ...app.display, [key]: id };
   saveDisplay(app.display);
   applyPageTheme(app.display);
   terminalView.setDisplay(terminalDisplay(app.display));
+  if (key === 'width' && id === 'phone' && app.paneId) {
+    app.claimOnAttach.add(app.paneId);
+    app.sentNatural = '';
+    scheduleNaturalSize();
+  }
 }
 
 // Each choice applies at once; the backdrop stays clear so the screen behind shows it.
@@ -1042,6 +1348,7 @@ function showDisplay() {
       el('div', { class: 'display-settings' },
         group('size', '文字サイズ', textSizes, 'segmented', size => [styled(el('span', {}, size.label), { 'font-size': `${size.font}px` })]),
         group('spacing', '行間', spacings, 'segmented', spacing => [spacing.label]),
+        group('width', 'cmdの幅', widths, 'segmented', width => [(isWide() && width.wideLabel) || width.label]),
         // Each choice is drawn in its own colours.
         group('theme', 'テーマ', themes, 'theme-grid', theme => {
           const colors = theme.terminal;
@@ -1075,13 +1382,16 @@ const terminalView = new TerminalView({
   },
   // A text box grown by a long message should not shrink the PTY.
   extraHeight: () => (termScreen ? Math.max(0, termScreen.input.offsetHeight - 40) : 0),
+  // A touch screen typing into a text box has its keyboard up.
+  keyboardOpen: () => coarseQuery.matches && !!document.activeElement?.matches?.('textarea, input[type=text], input[type=search], input:not([type])'),
   display: terminalDisplay(app.display),
 });
 let naturalTimer = 0;
 
+// Rotating, unfolding or resizing the window sends one size once it settles, so the program redraws once.
 function scheduleNaturalSize() {
   clearTimeout(naturalTimer);
-  naturalTimer = setTimeout(sendNaturalSize, 250);
+  naturalTimer = setTimeout(sendNaturalSize, 150);
 }
 
 function controlChar(char) {
@@ -1097,7 +1407,10 @@ function sendInput(data) {
     if (data) toast('PCに接続していません', 'error');
     return false;
   }
-  const sent = send({ type: 'input', pane: app.attachedPane, data, claim: true });
+  // Typing takes the width, at the size the screen has now.
+  const claim = takesWidth();
+  if (claim && naturalTimer) sendNaturalSize();
+  const sent = send({ type: 'input', pane: app.attachedPane, data, claim });
   if (!sent) toast('PCに接続していません', 'error');
   return sent;
 }
@@ -1166,8 +1479,22 @@ function buildTerminalScreen() {
     status: el('div', { class: 'conn-status', role: 'status' }),
     overlay: el('div', { class: 'term-overlay', hidden: true }),
     area: el('div', { class: 'term-area' }),
+    // The wide layout: the folder's panes across the top, as the PC's own tabs.
+    tabs: el('div', { class: 'tab-strip', role: 'tablist', 'aria-label': 'タブ' }),
+    inputToggle: button({
+      class: 'icon-button', 'aria-label': '入力欄', title: '入力欄', 'aria-pressed': String(app.wideInput),
+      onclick: () => {
+        app.wideInput = !app.wideInput;
+        try { localStorage.setItem(wideInputKey, app.wideInput ? 'on' : 'off'); } catch { /* lasts until reload */ }
+        screen.inputToggle.setAttribute('aria-pressed', String(app.wideInput));
+        screen.element.classList.toggle('has-input', app.wideInput);
+        if (app.wideInput) input.focus();
+        else terminalView.focus();
+      },
+    }, svg('textbox')),
   };
-  screen.element = el('div', { class: 'screen term-screen' },
+  screen.element = el('div', { class: `screen term-screen${app.wideInput ? ' has-input' : ''}` },
+    el('header', { class: 'tab-bar' }, screen.tabs, screen.inputToggle),
     el('header', { class: 'top-bar' },
       button({ class: 'icon-button', 'aria-label': '一覧に戻る', onclick: goBack }, svg('back')),
       screen.shell,
@@ -1270,11 +1597,6 @@ async function uploadImage(fileInput) {
 }
 
 function renderTerminal() {
-  if (!termScreen) termScreen = buildTerminalScreen();
-  if (root.firstChild !== termScreen.element) {
-    root.replaceChildren(termScreen.element);
-    terminalView.mount(termScreen.area);
-  }
   const entry = findPane(app.paneId);
   if (entry) {
     termScreen.title.textContent = paneTitle(entry);
@@ -1288,15 +1610,42 @@ function renderTerminal() {
     termScreen.shell.replaceChildren();
     termScreen.activity.replaceChildren();
   }
+  renderTabStrip(entry);
   renderStatus();
 }
 
+// Every pane of the open pane's folder; a split tab's panes are named as on the list.
+function renderTabStrip(entry) {
+  const strip = termScreen.tabs;
+  if (!isWide() || !entry) {
+    strip.replaceChildren();
+    return;
+  }
+  const items = (entry.workspace.tabs || []).flatMap(tab => (tab.panes || []).map(pane => ({ workspace: entry.workspace, tab, pane })));
+  strip.replaceChildren(...items.map(item => {
+    const selected = item.pane.id === app.paneId;
+    const activity = activityBadge(item.pane.activity);
+    return button({
+      class: 'tab-chip',
+      role: 'tab',
+      'aria-selected': String(selected),
+      tabIndex: selected ? 0 : -1,
+      title: paneTitle(item),
+      onclick: () => openPane(item.pane.id, true),
+    }, shellIcon(item.pane.shell), el('span', { class: 'tab-chip-label truncate' }, paneTitle(item)), activity);
+  }));
+  strip.querySelector('[aria-selected=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+
 function renderTerminalOverlay() {
-  if (!termScreen || !app.paneId) return;
-  const entry = findPane(app.paneId);
+  if (!termScreen) return;
+  const entry = app.paneId && findPane(app.paneId);
   const { overlay } = termScreen;
   let content = null;
-  if (!app.state) content = el('p', {}, '接続しています…');
+  if (!app.paneId) {
+    // Side by side with nothing open: no old output behind.
+    if (isWide()) content = app.state ? el('div') : el('p', {}, '接続しています…');
+  } else if (!app.state) content = el('p', {}, '接続しています…');
   else if (!entry) content = el('div', { class: 'overlay-box' }, el('p', {}, 'このペインは閉じられました'), button({ class: 'primary-button', onclick: goBack }, '一覧に戻る'));
   else if (!entry.pane.running) {
     const starting = app.starting.has(entry.pane.id);
@@ -1304,6 +1653,7 @@ function renderTerminalOverlay() {
       el('p', {}, starting ? '起動しています…' : 'このペインはまだ起動していません'),
       starting ? null : button({ class: 'primary-button', onclick: () => startPane(entry.pane.id) }, '起動'));
   }
+  overlay.classList.toggle('is-blank', !app.paneId);
   overlay.replaceChildren(...(content ? [content] : []));
   overlay.hidden = !content;
 }
@@ -1347,7 +1697,7 @@ async function api(path, options = {}) {
 async function togglePush() {
   if (!pushSupported()) {
     const ios = /iPhone|iPad/.test(navigator.userAgent);
-    toast(ios && !navigator.standalone ? '通知はホーム画面に追加したcmdnで使えます' : 'このブラウザは通知に対応していません', 'error');
+    toast(ios && !navigator.standalone ? '通知はホーム画面に追加したcmdnで使えます' : 'このブラウザーは通知に対応していません', 'error');
     return;
   }
   if (app.pushOn) {
@@ -1409,17 +1759,66 @@ async function refreshPushSubscription() {
 
 // --- render -----------------------------------------------------------------
 
+// The list and the terminal stay in the page; the layout shows one or both, so neither loses its place.
+let mainScreen = null;
+
+function mountMain() {
+  if (!listScreen) buildListScreen();
+  if (!termScreen) termScreen = buildTerminalScreen();
+  if (!mainScreen) mainScreen = el('div', { class: 'main-layout' }, listScreen.element, termScreen.element);
+  if (root.firstChild !== mainScreen) root.replaceChildren(mainScreen);
+  const wide = isWide();
+  mainScreen.classList.toggle('is-wide', wide);
+  const showList = wide || !app.paneId;
+  const showTerm = wide || !!app.paneId;
+  if (!showList && !listScreen.element.hidden) {
+    // display: none forgets the scroll position.
+    listScreen.scroll[listScreen.showing || 'folders'] = listScreen.body.scrollTop;
+  }
+  if (showList && listScreen.element.hidden) listScreen.reshown = true;
+  listScreen.element.hidden = !showList;
+  const termWasHidden = termScreen.element.hidden || !terminalView.terminal.element;
+  termScreen.element.hidden = !showTerm;
+  if (showTerm && termWasHidden) terminalView.mount(termScreen.area);
+  return { showList, showTerm };
+}
+
+// Side by side, a pane is always open when there is one: the PC's active one, else the newest folder's first.
+function defaultPane() {
+  const active = (app.state?.workspaces || []).find(workspace => workspace.path === app.state.activeWorkspace);
+  for (const workspace of [active, ...sortedWorkspaces()]) {
+    const tabs = workspace?.tabs || [];
+    const tab = tabs.find(item => item.active && item.panes?.length) || tabs.find(item => item.panes?.length);
+    if (tab) return tab.panes[0].id;
+  }
+  return null;
+}
+
 function render() {
   if (!app.session) return;
   if (app.screen !== 'main') enterScreen('main');
-  if (app.paneId) renderTerminal();
-  else {
-    terminalView.blur();
-    document.title = 'cmdn';
-    renderList();
-    renderStatus();
+  if (isWide() && app.state) {
+    // A pane closed on the PC gives way to another; the list stays in view, so nothing needs a way back.
+    if (app.paneId && !findPane(app.paneId)) {
+      history.replaceState(null, '', location.pathname);
+      setPane(null);
+      return;
+    }
+    const pane = !app.paneId && defaultPane();
+    if (pane) {
+      history.replaceState(null, '', `#pane=${encodeURIComponent(pane)}`);
+      setPane(pane);
+      return;
+    }
   }
-  placeUpdateBar(root.firstChild);
+  const { showList, showTerm } = mountMain();
+  if (showList) renderList();
+  if (showTerm) renderTerminal();
+  if (!app.paneId) document.title = 'cmdn';
+  if (!showTerm) terminalView.blur();
+  renderStatus();
+  showSessions(showList && currentView() === 'sessions');
+  placeUpdateBar(showList ? listScreen.element : termScreen.element);
   syncAttach();
 }
 

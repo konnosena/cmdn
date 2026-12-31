@@ -1,9 +1,11 @@
 //! HTTP and WebSocket server on 127.0.0.1, reached through `tailscale serve`.
 
+pub(super) mod pc;
+
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -37,6 +39,7 @@ use super::{
 };
 use crate::{
     clipboard,
+    sessions::Tool,
     terminal::{Owner, PaneEvent, Shell, Size},
 };
 
@@ -177,7 +180,39 @@ async fn gate(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
+    if request.uri().path().starts_with("/api/") || request.headers().contains_key(header::UPGRADE)
+    {
+        let Ok(mut windows) = phone_guard(&app.remote) else {
+            return locked();
+        };
+        let mut epoch = app.remote.phone_epoch.subscribe();
+        return tokio::select! {
+            biased;
+            _=windows.changed()=>locked(),
+            _=epoch.changed()=>locked(),
+            response=next.run(request)=>response,
+        };
+    }
     next.run(request).await
+}
+
+pub(super) fn phone_guard(remote: &Remote) -> Result<tokio::sync::watch::Receiver<bool>, String> {
+    let mut inner = remote.lock();
+    let current = crate::pc_security::guard()?;
+    update_guard(&mut inner, &current);
+    Ok(current)
+}
+fn update_guard(inner: &mut super::Inner, current: &tokio::sync::watch::Receiver<bool>) {
+    if inner
+        .windows
+        .as_ref()
+        .is_some_and(|w| w.has_changed().unwrap_or(true))
+    {
+        inner.unlock.clear();
+        inner.pending.clear();
+        inner.pairing = None;
+    }
+    inner.windows = Some(current.clone());
 }
 
 fn error(status: StatusCode, message: &str) -> Response {
@@ -223,7 +258,7 @@ fn passkey_error(failure: PasskeyError) -> Response {
         PasskeyError::UnknownCredential => (
             StatusCode::UNAUTHORIZED,
             Json(json!({
-                "error": "このスマホの登録は解除されています。PCで新しいペアリングコードを表示してください。",
+                "error": "このデバイスの登録は解除されています。PCで新しいペアリングコードを表示してください。",
                 "unknownCredential": true,
             })),
         )
@@ -258,7 +293,10 @@ async fn register_options(State(app): State<App>, headers: HeaderMap) -> Respons
     };
     match app.remote.register_options(&device, &app.gate.party()) {
         Ok(options) => Json(options).into_response(),
-        Err(failure) => passkey_error(failure),
+        Err(failure) => {
+            pc::trust::log(&app.remote, "ブラウザー", "パスキー認証失敗", true);
+            passkey_error(failure)
+        }
     }
 }
 
@@ -276,7 +314,10 @@ async fn register(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Re
         .register_passkey(&device, &app.gate.party(), &request)
     {
         Ok(unlocked) => Json(unlocked.to_json()).into_response(),
-        Err(failure) => passkey_error(failure),
+        Err(failure) => {
+            pc::trust::log(&app.remote, "ブラウザー", "パスキー認証失敗", true);
+            passkey_error(failure)
+        }
     }
 }
 
@@ -291,7 +332,10 @@ async fn login(State(app): State<App>, body: Bytes) -> Response {
     };
     match app.remote.login(&app.gate.party(), &request) {
         Ok(unlocked) => Json(unlocked.to_json()).into_response(),
-        Err(failure) => passkey_error(failure),
+        Err(failure) => {
+            pc::trust::log(&app.remote, "ブラウザー", "パスキー認証失敗", true);
+            passkey_error(failure)
+        }
     }
 }
 
@@ -303,8 +347,20 @@ struct PairRequest {
 }
 
 async fn pair(State(app): State<App>, Json(request): Json<PairRequest>) -> Response {
-    match app.remote.pair(&request.code, &request.name) {
+    let result = app.remote.pair(&request.code, &request.name);
+    if result.is_err() {
+        pc::trust::log(&app.remote, "ブラウザー", "ペアリング失敗", true);
+    }
+    match result {
         Ok((ticket, id, name)) => {
+            if pc::trust::approve(&app.remote, format!("ブラウザー・{name}"))
+                .await
+                .is_err()
+                || app.remote.ticket_device(&ticket).as_ref() != Some(&id)
+            {
+                let _ = app.remote.revoke(&id);
+                return error(StatusCode::FORBIDDEN, "PCで登録が承認されませんでした。");
+            }
             Json(json!({ "ticket": ticket, "device": { "id": id, "name": name } })).into_response()
         }
         Err(PairError::NoCode) => error(
@@ -523,14 +579,31 @@ enum ClientMessage {
     Start {
         pane: String,
     },
+    /// The client's own size, which applies while it has the terminal.
     Resize {
         pane: String,
         cols: u16,
         rows: u16,
     },
+    /// The client takes the terminal at its own size (protocol 4).
+    Claim {
+        pane: String,
+        cols: u16,
+        rows: u16,
+    },
+    /// The client gives the terminal back to the desktop (protocol 4).
+    Release {
+        pane: String,
+    },
     OpenTab {
         workspace: String,
         shell: Shell,
+    },
+    Sessions,
+    /// Any other field, a folder or a command, is ignored.
+    ResumeSession {
+        tool: Tool,
+        id: String,
     },
     Ping,
 }
@@ -543,6 +616,10 @@ struct Attachment {
 
 fn text(value: Value) -> Message {
     Message::Text(value.to_string().into())
+}
+
+fn state(remote: &Remote) -> Message {
+    Message::Text(remote.state_message().as_ref().into())
 }
 
 fn close(code: u16, reason: &'static str) -> Message {
@@ -580,10 +657,58 @@ async fn next_event(attachment: &mut Option<Attachment>) -> Option<PaneEvent> {
     }
 }
 
+trait TerminalSink {
+    /// The number this connection takes terminals with, or `None` when the
+    /// host ignores its sizes.
+    fn sizer(&self) -> Option<u64>;
+    fn send(&mut self, message: Message) -> impl Future<Output = Result<(), axum::Error>> + Send;
+}
+
+/// One connected phone, browser or app, which may take a terminal's size.
+/// When it goes, so does every size it took.
+struct Client<'a> {
+    remote: &'a Remote,
+    id: u64,
+}
+
+impl<'a> Client<'a> {
+    fn new(remote: &'a Remote, name: String) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        remote.clients.lock().unwrap().insert(id, name);
+        Self { remote, id }
+    }
+}
+
+impl Drop for Client<'_> {
+    fn drop(&mut self) {
+        self.remote.terminals.release_client(self.id);
+        self.remote.clients.lock().unwrap().remove(&self.id);
+    }
+}
+
+/// The size a client reports, raised to the minimum; `None` when it is not a size at all.
+fn client_size(cols: u16, rows: u16) -> Option<Size> {
+    ((1..=1000).contains(&cols) && (1..=1000).contains(&rows)).then_some(Size { cols, rows })
+}
+
+struct Phone {
+    socket: WebSocket,
+    client: u64,
+}
+impl TerminalSink for Phone {
+    fn sizer(&self) -> Option<u64> {
+        Some(self.client)
+    }
+    async fn send(&mut self, message: Message) -> Result<(), axum::Error> {
+        WebSocket::send(&mut self.socket, message).await
+    }
+}
+
 /// Attaches to a pane: `attached`, then the replay as one binary frame.
 async fn attach(
     remote: &Remote,
-    socket: &mut WebSocket,
+    socket: &mut impl TerminalSink,
     pane: String,
 ) -> Result<Option<Attachment>, axum::Error> {
     let (sender, events) = mpsc::channel(PANE_QUEUE);
@@ -619,7 +744,7 @@ fn detach(remote: &Remote, attachment: &mut Option<Attachment>) {
 
 async fn handle(
     remote: &Remote,
-    socket: &mut WebSocket,
+    socket: &mut impl TerminalSink,
     attachment: &mut Option<Attachment>,
     message: &str,
 ) -> Result<(), axum::Error> {
@@ -630,34 +755,65 @@ async fn handle(
             ))
             .await;
     };
+    let sizer = socket.sizer();
+    // Leaving a pane gives back its size; attaching again to the same pane does not.
+    let leave = |attachment: &Option<Attachment>, next: Option<&str>| {
+        if let (Some(client), Some(previous)) = (sizer, attachment.as_ref())
+            && next != Some(previous.pane.as_str())
+        {
+            remote.terminals.release(&previous.pane, client);
+        }
+    };
     let failure = match message {
         ClientMessage::Auth {} => None,
         ClientMessage::Attach { pane } => {
+            leave(attachment, Some(&pane));
             detach(remote, attachment);
             *attachment = attach(remote, socket, pane).await?;
             None
         }
         ClientMessage::Detach => {
+            leave(attachment, None);
             detach(remote, attachment);
             None
         }
         ClientMessage::Input { pane, data, claim } => {
-            if claim {
-                remote.terminals.claim(&pane, Owner::Remote);
+            if let Some(client) = sizer.filter(|_| claim) {
+                remote.terminals.claim(&pane, Owner::Remote(client));
             }
-            remote.write_input(&pane, data);
+            // An empty input only claims; it is not activity in the folder.
+            if !data.is_empty() {
+                remote.write_input(&pane, data);
+            }
             None
         }
         ClientMessage::Start { pane } => remote.start_pane(&pane).err(),
         ClientMessage::Resize { pane, cols, rows } => {
-            if (2..=1000).contains(&cols) && (2..=1000).contains(&rows) {
-                remote
-                    .terminals
-                    .resize(&pane, Owner::Remote, Size { cols, rows });
+            if let (Some(client), Some(size)) = (sizer, client_size(cols, rows)) {
+                remote.terminals.resize(&pane, Owner::Remote(client), size);
+            }
+            None
+        }
+        ClientMessage::Claim { pane, cols, rows } => {
+            if let (Some(client), Some(size)) = (sizer, client_size(cols, rows)) {
+                remote.terminals.take(&pane, client, size);
+            }
+            None
+        }
+        ClientMessage::Release { pane } => {
+            if let Some(client) = sizer {
+                remote.terminals.release(&pane, client);
             }
             None
         }
         ClientMessage::OpenTab { workspace, shell } => remote.open_tab(&workspace, shell).err(),
+        ClientMessage::Sessions => {
+            let items = remote.session_items().await;
+            return socket
+                .send(text(json!({ "type": "sessions", "items": items })))
+                .await;
+        }
+        ClientMessage::ResumeSession { tool, id } => remote.resume_session(tool, &id).await.err(),
         ClientMessage::Ping => return socket.send(text(json!({ "type": "pong" }))).await,
     };
     match failure {
@@ -672,108 +828,145 @@ async fn handle(
 
 async fn session(remote: Arc<Remote>, mut socket: WebSocket, permit: Unauthenticated) {
     // Subscribe first so that a revocation during authentication is not missed.
-    let mut broadcasts = remote.broadcast.subscribe();
-    let connection = first_frame(&remote, &mut socket).await;
-    drop(permit);
-    let Some(connection) = connection else {
-        let _ = socket
-            .send(text(json!({
-                "type": "error",
-                "message": "ロックを解除してください。",
-                "reauth": true,
-            })))
-            .await;
-        let _ = socket.send(close(CLOSE_LOCKED, "locked")).await;
+    let Ok(mut windows) = phone_guard(&remote) else {
         return;
     };
-    let device = connection.device.clone();
+    let mut epoch = remote.phone_epoch.subscribe();
     let mut attachment: Option<Attachment> = None;
-    if socket
-        .send(Message::Text(remote.state_message().as_ref().into()))
-        .await
-        .is_err()
-    {
-        return;
-    }
-    loop {
-        let result = tokio::select! {
-            message = socket.recv() => match message {
-                Some(Ok(Message::Text(message))) => {
-                    if !connection.activity() {
-                        let (code, reason) = if remote.has_device(&device) {
-                            (CLOSE_LOCKED, "locked")
-                        } else {
-                            (CLOSE_UNAUTHORIZED, "revoked")
-                        };
-                        let _ = socket.send(close(code, reason)).await;
+    // Cancel pending sends as well as reads when the PC locks or policy changes.
+    let serve = async {
+        let mut broadcasts = remote.broadcast.subscribe();
+        let connection = first_frame(&remote, &mut socket).await;
+        drop(permit);
+        let Some(connection) = connection else {
+            pc::trust::log(&remote, "ブラウザー", "セッション認証失敗", true);
+            let _ = socket
+                .send(text(json!({
+                    "type": "error",
+                    "message": "ロックを解除してください。",
+                    "reauth": true,
+                })))
+                .await;
+            let _ = socket.send(close(CLOSE_LOCKED, "locked")).await;
+            return;
+        };
+        let device = connection.device.clone();
+        let name = {
+            let inner = remote.lock();
+            let Some(d) = inner.config.devices.iter().find(|d| d.id == device) else {
+                return;
+            };
+            d.name.clone()
+        };
+
+        let _audit = pc::Audit::begin(&remote, format!("ブラウザー・{name}"), true);
+        let client = Client::new(&remote, name);
+        let mut socket = Phone {
+            socket,
+            client: client.id,
+        };
+
+        if socket.send(state(&remote)).await.is_err() {
+            return;
+        }
+        loop {
+            let result = tokio::select! {
+
+                message = socket.socket.recv() => match message {
+                    Some(Ok(Message::Text(message))) => {
+                        if !connection.activity() {
+                            let (code, reason) = if remote.has_device(&device) {
+                                (CLOSE_LOCKED, "locked")
+                            } else {
+                                (CLOSE_UNAUTHORIZED, "revoked")
+                            };
+                            let _ = socket.send(close(code, reason)).await;
+                            break;
+                        }
+                        handle(&remote, &mut socket, &mut attachment, &message).await
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => Ok(()),
+                },
+                broadcast = broadcasts.recv() => match broadcast {
+                    Ok(Broadcast::State) => socket.send(state(&remote)).await,
+                    Ok(Broadcast::Revoked(id, message)) if id == device => {
+                        let _ = socket
+                            .send(text(json!({ "type": "error", "message": message })))
+                            .await;
+                        let _ = socket.send(close(CLOSE_UNAUTHORIZED, "revoked")).await;
                         break;
                     }
-                    handle(&remote, &mut socket, &mut attachment, &message).await
-                }
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                Some(Ok(_)) => Ok(()),
-            },
-            broadcast = broadcasts.recv() => match broadcast {
-                Ok(Broadcast::State(state)) => {
-                    socket.send(Message::Text(state.as_ref().into())).await
-                }
-                Ok(Broadcast::Revoked(id, message)) if id == device => {
-                    let _ = socket
-                        .send(text(json!({ "type": "error", "message": message })))
-                        .await;
-                    let _ = socket.send(close(CLOSE_UNAUTHORIZED, "revoked")).await;
+                    Ok(Broadcast::Revoked(..)) => Ok(()),
+                    Ok(Broadcast::Shutdown) | Err(RecvError::Closed) => {
+                        let _ = socket.send(close(1001, "stopped")).await;
+                        break;
+                    }
+                    // A missed revocation must still close the socket.
+                    Err(RecvError::Lagged(_)) if !remote.has_device(&device) => {
+                        let _ = socket.send(close(CLOSE_UNAUTHORIZED, "revoked")).await;
+                        break;
+                    }
+                    Err(RecvError::Lagged(_)) => socket.send(state(&remote)).await,
+                },
+                () = tokio::time::sleep_until(connection.ends) => {
+                    let _ = socket.send(close(CLOSE_LOCKED, "expired")).await;
                     break;
                 }
-                Ok(Broadcast::Revoked(..)) => Ok(()),
-                Ok(Broadcast::Shutdown) | Err(RecvError::Closed) => {
-                    let _ = socket.send(close(1001, "stopped")).await;
-                    break;
-                }
-                // A missed revocation must still close the socket.
-                Err(RecvError::Lagged(_)) if !remote.has_device(&device) => {
-                    let _ = socket.send(close(CLOSE_UNAUTHORIZED, "revoked")).await;
-                    break;
-                }
-                Err(RecvError::Lagged(_)) => {
-                    socket.send(Message::Text(remote.state_message().as_ref().into())).await
-                }
-            },
-            () = tokio::time::sleep_until(connection.ends) => {
-                let _ = socket.send(close(CLOSE_LOCKED, "expired")).await;
+                event = next_event(&mut attachment) => {
+                    forward(&remote, &mut socket, &mut attachment, event).await
+                },
+            };
+            if result.is_err() {
                 break;
             }
-            event = next_event(&mut attachment) => match event {
-                Some(PaneEvent::Data(bytes)) => socket.send(Message::Binary(bytes.into())).await,
-                Some(PaneEvent::Size(Size { cols, rows })) => {
-                    let pane = attachment.as_ref().map(|attachment| attachment.pane.clone());
-                    socket
-                        .send(text(json!({ "type": "size", "pane": pane, "cols": cols, "rows": rows })))
-                        .await
-                }
-                Some(PaneEvent::Exit(code)) => {
-                    let pane = attachment.take().map(|attachment| attachment.pane);
-                    socket
-                        .send(text(json!({ "type": "exit", "pane": pane, "code": code })))
-                        .await
-                }
-                // The viewer fell behind and was dropped: replay from the ring.
-                None => match attachment.take() {
-                    Some(previous) => {
-                        remote.terminals.detach(&previous.pane, previous.subscriber);
-                        attach(&remote, &mut socket, previous.pane)
-                            .await
-                            .map(|attached| attachment = attached)
-                    }
-                    None => Ok(()),
-                },
-            },
-        };
-        if result.is_err() {
-            break;
         }
+    };
+    tokio::select! {
+        biased;
+        _=windows.changed()=>{},
+        _=epoch.changed()=>{},
+        _=serve=>{},
     }
+
     detach(&remote, &mut attachment);
-    drop(connection);
+}
+
+async fn forward(
+    remote: &Remote,
+    socket: &mut impl TerminalSink,
+    attachment: &mut Option<Attachment>,
+    event: Option<PaneEvent>,
+) -> Result<(), axum::Error> {
+    match event {
+        Some(PaneEvent::Data(bytes)) => socket.send(Message::Binary(bytes.into())).await,
+        Some(PaneEvent::Size(Size { cols, rows })) => {
+            let pane = attachment
+                .as_ref()
+                .map(|attachment| attachment.pane.clone());
+            socket
+                .send(text(
+                    json!({ "type": "size", "pane": pane, "cols": cols, "rows": rows }),
+                ))
+                .await
+        }
+        Some(PaneEvent::Exit(code)) => {
+            let pane = attachment.take().map(|attachment| attachment.pane);
+            socket
+                .send(text(json!({ "type": "exit", "pane": pane, "code": code })))
+                .await
+        }
+        // The viewer fell behind and was dropped: replay from the ring.
+        None => match attachment.take() {
+            Some(previous) => {
+                remote.terminals.detach(&previous.pane, previous.subscriber);
+                attach(remote, socket, previous.pane)
+                    .await
+                    .map(|attached| *attachment = attached)
+            }
+            None => Ok(()),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -848,6 +1041,71 @@ mod tests {
             Arc::new(|_, _| {}),
         );
         (profile, remote)
+    }
+
+    #[test]
+    fn lock_and_unlock_invalidate_phone_tickets_and_sessions() {
+        let (_profile, remote) = remote();
+        let (tx, rx) = tokio::sync::watch::channel(true);
+        update_guard(&mut remote.lock(), &rx);
+        let code = super::super::auth::Pairing::new(std::time::Instant::now());
+        let value = code.code().to_owned();
+        remote.lock().pairing = Some(code);
+        let (ticket, id, _) = remote.pair(&value, "Phone").unwrap();
+        let token = remote.lock().unlock.open(&id, std::time::Instant::now());
+        tx.send_replace(false);
+        tx.send_replace(true);
+        update_guard(&mut remote.lock(), &tx.subscribe());
+        assert!(remote.ticket_device(&ticket).is_none());
+        assert!(
+            remote
+                .lock()
+                .unlock
+                .touch(&token, std::time::Instant::now())
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn phone_ticket_requires_approval() {
+        for allow in [false, true] {
+            let (_profile, remote) = remote();
+            let pairing = super::super::auth::Pairing::new(std::time::Instant::now());
+            let code = pairing.code().to_owned();
+            remote.lock().pairing = Some(pairing);
+            let app = App {
+                remote: remote.clone(),
+                web: remote.web.clone(),
+                unauthenticated: Arc::new(AtomicUsize::new(0)),
+                gate: Arc::new(Gate {
+                    host: HOST.into(),
+                    origin: format!("https://{HOST}"),
+                    login: "test".into(),
+                    rp_id: HOST.into(),
+                    policy: HeaderValue::from_static("default-src 'none'"),
+                }),
+            };
+            let task = tokio::spawn(pair(
+                State(app),
+                Json(PairRequest {
+                    code,
+                    name: "Phone".into(),
+                }),
+            ));
+            tokio::task::yield_now().await;
+            assert!(!task.is_finished());
+            let (_, response) = remote.pc_approval.lock().unwrap().take().unwrap();
+            response.send(allow).unwrap();
+            assert_eq!(
+                task.await.unwrap().status(),
+                if allow {
+                    StatusCode::OK
+                } else {
+                    StatusCode::FORBIDDEN
+                }
+            );
+            assert_eq!(remote.lock().pending.len(), usize::from(allow));
+        }
     }
 
     fn app() -> (tempfile::TempDir, Router) {
@@ -1066,6 +1324,7 @@ mod tests {
 
     #[test]
     fn the_built_in_web_app_is_served_by_default() {
+        let _steady = crate::pc_security::steady_sessions();
         let installs = Installs::new();
         let (_profile, server) = installs.serve();
         let page = server.get("/", "");
@@ -1079,6 +1338,7 @@ mod tests {
 
     #[test]
     fn a_newer_install_is_served() {
+        let _steady = crate::pc_security::steady_sessions();
         let installs = Installs::new();
         let (_profile, server) = installs.serve();
         assert_eq!(
@@ -1113,6 +1373,7 @@ mod tests {
 
     #[test]
     fn other_protocols_and_older_installs_are_ignored() {
+        let _steady = crate::pc_security::steady_sessions();
         let installs = Installs::new();
         installs.add("x64-older", -10, assets::PROTOCOL, "older");
         installs.add("x64-next", 5, assets::PROTOCOL + 1, "next");
@@ -1128,6 +1389,7 @@ mod tests {
 
     #[test]
     fn an_incomplete_install_keeps_the_served_app() {
+        let _steady = crate::pc_security::steady_sessions();
         let installs = Installs::new();
         let (_profile, server) = installs.serve();
         installs.add("x64-first", 1, assets::PROTOCOL, "first");
@@ -1153,6 +1415,7 @@ mod tests {
 
     #[test]
     fn a_deleted_install_is_still_served_from_memory() {
+        let _steady = crate::pc_security::steady_sessions();
         let installs = Installs::new();
         let (_profile, server) = installs.serve();
         let folder = installs.add("x64-gone", 1, assets::PROTOCOL, "gone");
@@ -1189,6 +1452,7 @@ mod tests {
 
     #[test]
     fn an_exe_outside_the_install_root_serves_its_own_app() {
+        let _steady = crate::pc_security::steady_sessions();
         let installs = Installs::new();
         installs.add("x64-newer", 1, assets::PROTOCOL, "newer");
         let elsewhere = tempfile::tempdir().unwrap();
@@ -1211,6 +1475,7 @@ mod tests {
 
     #[test]
     fn the_web_version_is_behind_the_gate() {
+        let _steady = crate::pc_security::steady_sessions();
         let installs = Installs::new();
         let (_profile, remote) = remote();
         let router = router_with(remote, &node(), installs.web());
@@ -1229,6 +1494,7 @@ mod tests {
 
     #[test]
     fn checking_the_version_is_not_a_use_of_the_phone() {
+        let _steady = crate::pc_security::steady_sessions();
         let (_profile, remote) = remote();
         let id = "phone".to_string();
         let seen = super::super::now_ms() - 2 * super::super::SEEN_INTERVAL;
@@ -1300,6 +1566,347 @@ mod tests {
             "{response}"
         );
         assert!(response.contains("frame-ancestors 'none'"), "{response}");
+    }
+
+    struct Recorder(Vec<Value>);
+
+    impl TerminalSink for Recorder {
+        fn sizer(&self) -> Option<u64> {
+            None
+        }
+        async fn send(&mut self, message: Message) -> Result<(), axum::Error> {
+            if let Message::Text(text) = message {
+                self.0.push(serde_json::from_str(&text).unwrap());
+            }
+            Ok(())
+        }
+    }
+
+    type Events = std::sync::mpsc::Receiver<(String, Value)>;
+
+    /// A host with made-up sessions, whose events to the desktop are kept.
+    fn listing_remote() -> (tempfile::TempDir, Arc<Remote>, Events) {
+        let profile = tempfile::tempdir().unwrap();
+        let (events, received) = std::sync::mpsc::channel();
+        let remote = Remote::new(
+            profile.path().into(),
+            crate::terminal::Terminals::default(),
+            Arc::new(move |event, payload| {
+                let _ = events.send((event.to_string(), payload));
+            }),
+        );
+        super::super::tests::scanned_sessions(&remote);
+        (profile, remote, received)
+    }
+
+    async fn replies(remote: &Remote, message: &Value) -> Vec<Value> {
+        let mut sink = Recorder(Vec::new());
+        handle(remote, &mut sink, &mut None, &message.to_string())
+            .await
+            .unwrap();
+        sink.0
+    }
+
+    #[tokio::test]
+    async fn the_session_list_is_the_scan() {
+        let (_profile, remote, events) = listing_remote();
+        assert_eq!(
+            replies(&remote, &json!({ "type": "sessions" })).await,
+            [super::super::tests::listed_sessions()]
+        );
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn resuming_takes_the_folder_only_from_the_scan() {
+        use super::super::tests::{CLAUDE_SESSION, OPENCODE_SESSION};
+        let (_profile, remote, events) = listing_remote();
+        let missing = json!({ "type": "error", "message": "セッションが見つかりません。" });
+        let unknown = json!({ "type": "error", "message": "不明なメッセージです。" });
+        let resume =
+            |tool: &str, id: &str| json!({ "type": "resume-session", "tool": tool, "id": id });
+        let mut with_folder = resume("claude", r"..\..\Windows");
+        with_folder["path"] = json!(r"C:\Windows");
+        for (message, expected) in [
+            // Well formed, but not in the scan.
+            (
+                resume("claude", "00000000-0000-4000-8000-000000000000"),
+                &missing,
+            ),
+            // The scan's id under another tool.
+            (resume("codex", CLAUDE_SESSION), &missing),
+            // OpenCode tells upper and lower case apart.
+            (
+                resume("opencode", &OPENCODE_SESSION.to_lowercase()),
+                &missing,
+            ),
+            // Not an id, folder or no folder.
+            (resume("claude", "--help"), &missing),
+            (with_folder, &missing),
+            (resume("cmd", CLAUDE_SESSION), &unknown),
+            (
+                json!({ "type": "resume-session", "tool": "claude" }),
+                &unknown,
+            ),
+        ] {
+            assert_eq!(
+                replies(&remote, &message).await,
+                [expected.clone()],
+                "{message}"
+            );
+        }
+        assert!(events.try_recv().is_err());
+
+        // A folder or a command sent along changes nothing.
+        let mut message = resume("claude", &CLAUDE_SESSION.to_uppercase());
+        for field in ["path", "cwd", "folder"] {
+            message[field] = json!(r"C:\Windows\System32");
+        }
+        message["command"] = json!("calc");
+        assert!(replies(&remote, &message).await.is_empty());
+        assert_eq!(
+            events.try_recv().unwrap(),
+            (
+                "remote-resume-session".into(),
+                json!({ "tool": "claude", "id": CLAUDE_SESSION, "cwd": r"C:\work\demo" })
+            )
+        );
+        assert!(
+            replies(&remote, &resume("opencode", OPENCODE_SESSION))
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            events.try_recv().unwrap().1,
+            json!({ "tool": "opencode", "id": OPENCODE_SESSION, "cwd": r"C:\Users\me\プロジェクト" })
+        );
+        assert!(events.try_recv().is_err());
+    }
+
+    /// A WebSocket client for the tests: masked text frames out, frames in.
+    struct Socket(std::net::TcpStream);
+
+    impl Socket {
+        fn open(address: std::net::SocketAddr) -> Self {
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            write!(
+                stream,
+                "GET /api/ws HTTP/1.1\r\nHost: {HOST}:8443\r\nTailscale-User-Login: me@example.com\r\n\
+                 Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            )
+            .unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head);
+            assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+            Socket(stream)
+        }
+
+        fn send(&mut self, message: &Value) {
+            use std::io::Write;
+            let payload = message.to_string().into_bytes();
+            let mask = [0x37, 0xfa, 0x21, 0x3d];
+            let mut frame = vec![0x81];
+            match payload.len() {
+                length @ 0..126 => frame.push(0x80 | length as u8),
+                length => {
+                    frame.push(0x80 | 126);
+                    frame.extend((length as u16).to_be_bytes());
+                }
+            }
+            frame.extend(mask);
+            frame.extend(
+                payload
+                    .iter()
+                    .enumerate()
+                    .map(|(index, byte)| byte ^ mask[index % 4]),
+            );
+            self.0.write_all(&frame).unwrap();
+        }
+
+        /// The next text frame.
+        fn read(&mut self) -> Value {
+            use std::io::Read;
+            loop {
+                let mut head = [0; 2];
+                self.0.read_exact(&mut head).unwrap();
+                let length = match head[1] & 0x7f {
+                    126 => {
+                        let mut length = [0; 2];
+                        self.0.read_exact(&mut length).unwrap();
+                        u16::from_be_bytes(length) as usize
+                    }
+                    127 => {
+                        let mut length = [0; 8];
+                        self.0.read_exact(&mut length).unwrap();
+                        u64::from_be_bytes(length) as usize
+                    }
+                    length => length as usize,
+                };
+                let mut payload = vec![0; length];
+                self.0.read_exact(&mut payload).unwrap();
+                match head[0] & 0x0f {
+                    1 => return serde_json::from_slice(&payload).unwrap(),
+                    8 => panic!("closed: {}", String::from_utf8_lossy(&payload)),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_phone_lists_and_resumes_sessions_over_its_websocket() {
+        use super::super::tests::CLAUDE_SESSION;
+        let _steady = crate::pc_security::steady_sessions();
+        let (_profile, remote, events) = listing_remote();
+        let id = "phone".to_string();
+        remote.lock().config.devices.push(super::super::Device {
+            id: id.clone(),
+            name: id.clone(),
+            created: super::super::now_ms(),
+            last_seen: super::super::now_ms(),
+            push_subscriptions: Vec::new(),
+            passkey: None,
+        });
+        let session = remote.lock().unlock.open(&id, std::time::Instant::now());
+        let server = Server::serve(trusted(router(remote.clone(), &node())));
+        let mut socket = Socket::open(server.address);
+        socket.send(&json!({ "type": "auth", "session": session }));
+        let state = socket.read();
+        assert_eq!(
+            (&state["type"], &state["sessions"]),
+            (&json!("state"), &json!(true))
+        );
+        socket.send(&json!({ "type": "sessions" }));
+        assert_eq!(socket.read(), super::super::tests::listed_sessions());
+        socket.send(&json!({ "type": "resume-session", "tool": "claude", "id": CLAUDE_SESSION, "path": r"C:\Windows" }));
+        socket.send(&json!({ "type": "resume-session", "tool": "claude", "id": "00000000-0000-4000-8000-000000000000" }));
+        // Handled in order: the first was handled before this reply came.
+        assert_eq!(socket.read()["message"], "セッションが見つかりません。");
+        let resumed: Vec<_> = events
+            .try_iter()
+            .filter(|(event, _)| event == "remote-resume-session")
+            .map(|(_, payload)| payload)
+            .collect();
+        assert_eq!(
+            resumed,
+            [json!({ "tool": "claude", "id": CLAUDE_SESSION, "cwd": r"C:\work\demo" })]
+        );
+    }
+
+    /// Browsers take the width of the pane they show; the latest claim wins,
+    /// and the PC gets it back when the owner releases, leaves or disconnects.
+    #[test]
+    fn browsers_take_the_width_and_give_it_back() {
+        let _steady = crate::pc_security::steady_sessions();
+        let profile = tempfile::tempdir().unwrap();
+        let terminals = crate::terminal::Terminals::default();
+        let (events, received) = std::sync::mpsc::channel();
+        let remote = Remote::new(
+            profile.path().into(),
+            terminals.clone(),
+            Arc::new(move |event, payload| {
+                if event == "terminal-size" {
+                    let _ = events.send(payload);
+                }
+            }),
+        );
+        let listener = remote.clone();
+        terminals.set_listener(Arc::new(move |event| listener.on_terminal_event(event)));
+        let system =
+            std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        terminals
+            .clone()
+            .start(
+                "test".into(),
+                profile.path().into(),
+                system,
+                crate::terminal::Shell::Cmd,
+                portable_pty::PtySize {
+                    cols: 90,
+                    rows: 24,
+                    ..Default::default()
+                },
+                tauri::ipc::Channel::new(|_| Ok(())),
+            )
+            .unwrap();
+        let mut sessions = Vec::new();
+        for name in ["Pixel 8", "iPad"] {
+            remote.lock().config.devices.push(super::super::Device {
+                id: name.into(),
+                name: name.into(),
+                created: super::super::now_ms(),
+                last_seen: super::super::now_ms(),
+                push_subscriptions: Vec::new(),
+                passkey: None,
+            });
+            sessions.push(remote.lock().unlock.open(name, std::time::Instant::now()));
+        }
+        let server = Server::serve(trusted(router(remote.clone(), &node())));
+        let open = |session: &str| {
+            let mut socket = Socket::open(server.address);
+            socket.send(&json!({ "type": "auth", "session": session }));
+            assert_eq!(socket.read()["width"], true);
+            socket.send(&json!({ "type": "attach", "pane": "test" }));
+            while socket.read()["type"] != "attached" {}
+            socket
+        };
+        let next = || {
+            let event = received.recv_timeout(Duration::from_secs(10)).unwrap();
+            (
+                event["owner"].as_str().unwrap().to_string(),
+                event["device"].as_str().map(str::to_string),
+                event["cols"].as_u64().unwrap(),
+                event["rows"].as_u64().unwrap(),
+            )
+        };
+        let remote_size =
+            |device: &str, cols, rows| ("remote".into(), Some(device.into()), cols, rows);
+        let desktop = ("desktop".to_string(), None, 90, 24);
+
+        let mut phone = open(&sessions[0]);
+        phone.send(&json!({ "type": "claim", "pane": "test", "cols": 40, "rows": 12 }));
+        assert_eq!(next(), remote_size("Pixel 8", 40, 12));
+        // The PC's own input takes it back; the phone's next input takes it again.
+        terminals.claim("test", Owner::Desktop);
+        assert_eq!(next(), desktop);
+        phone.send(&json!({ "type": "input", "pane": "test", "data": "", "claim": true }));
+        assert_eq!(next(), remote_size("Pixel 8", 40, 12));
+
+        // The latest claim wins. The phone's resize meanwhile waits for its next claim.
+        let mut tablet = open(&sessions[1]);
+        tablet.send(&json!({ "type": "claim", "pane": "test", "cols": 100, "rows": 30 }));
+        assert_eq!(next(), remote_size("iPad", 100, 30));
+        phone.send(&json!({ "type": "resize", "pane": "test", "cols": 44, "rows": 12 }));
+        phone.send(&json!({ "type": "input", "pane": "test", "data": "", "claim": true }));
+        assert_eq!(next(), remote_size("Pixel 8", 44, 12));
+
+        // Releasing (the page went to the background) gives it to the PC, not to the tablet.
+        phone.send(&json!({ "type": "release", "pane": "test" }));
+        assert_eq!(next(), desktop);
+
+        // The minimum holds; leaving the pane gives it back.
+        tablet.send(&json!({ "type": "claim", "pane": "test", "cols": 3, "rows": 2 }));
+        assert_eq!(next(), remote_size("iPad", 20, 5));
+        tablet.send(&json!({ "type": "detach" }));
+        assert_eq!(next(), desktop);
+
+        // So does disconnecting.
+        phone.send(&json!({ "type": "claim", "pane": "test", "cols": 40, "rows": 12 }));
+        assert_eq!(next(), remote_size("Pixel 8", 40, 12));
+        drop(phone);
+        assert_eq!(next(), desktop);
+        assert!(received.recv_timeout(Duration::from_millis(300)).is_err());
+        terminals.close_all();
     }
 
     #[test]

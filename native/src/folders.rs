@@ -2,6 +2,7 @@ use std::{
     env,
     ffi::OsString,
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -10,6 +11,8 @@ use serde::Serialize;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tauri::{AppHandle, Manager};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
+
+use crate::terminal::allowed_start_directory;
 
 pub fn install_root() -> Option<PathBuf> {
     env::var_os("LOCALAPPDATA").map(|local| PathBuf::from(local).join("Programs").join("cmdn"))
@@ -199,6 +202,80 @@ pub async fn folder_resolve(
     resolve(&directory, base.as_deref().unwrap_or(&home), &home)
 }
 
+/// The trimmed name, if Windows can hold a folder called that exactly.
+fn folder_name(name: &str) -> Result<&str, &'static str> {
+    const INVALID: &str = "フォルダー名に使えない文字が含まれています。";
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("フォルダー名を入力してください。");
+    }
+    if name == "." || name == ".." {
+        return Err("その名前は使えません。");
+    }
+    if name
+        .chars()
+        .any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c))
+    {
+        return Err(INVALID);
+    }
+    if name.ends_with(['.', ' ']) {
+        return Err("フォルダー名の末尾に「.」や空白は使えません。");
+    }
+    if name.encode_utf16().count() > 255 {
+        return Err("フォルダー名が長すぎます。");
+    }
+    // Windows treats a device name as the device even with an extension.
+    let stem = name.split('.').next().unwrap_or(name);
+    let stem = stem.trim_end_matches(' ').to_ascii_uppercase();
+    let numbered = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|number| {
+            matches!(
+                number,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        });
+    if numbered || ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str()) {
+        return Err("その名前は Windows で予約されているため使えません。");
+    }
+    Ok(name)
+}
+
+fn make_folder(parent: &str, name: &str) -> Result<PathBuf, &'static str> {
+    const NO_PARENT: &str = "作成先のフォルダーがありません。";
+    let name = folder_name(name)?;
+    let directory = Path::new(parent);
+    // The rule for folders a shell reports, with the parent as its own share, so
+    // UNC folders pass. Device paths are never a folder in the tree.
+    if parent.starts_with(r"\\?\")
+        || parent.starts_with(r"\\.\")
+        || !allowed_start_directory(parent, directory)
+        || !directory.is_absolute()
+        || !directory.is_dir()
+    {
+        return Err(NO_PARENT);
+    }
+    let path = directory.join(name);
+    match fs::create_dir(&path) {
+        Ok(()) => Ok(path),
+        Err(error) => Err(match error.kind() {
+            ErrorKind::AlreadyExists if path.is_dir() => "同じ名前のフォルダーがあります。",
+            ErrorKind::AlreadyExists => "同じ名前のファイルがあります。",
+            ErrorKind::PermissionDenied => "このフォルダーを作成する権限がありません。",
+            ErrorKind::InvalidFilename => "フォルダー名かパスが長すぎます。",
+            _ => "フォルダーを作成できませんでした。",
+        }),
+    }
+}
+
+/// Creates one folder in `parent`. Only the local window calls this: neither the
+/// phone remote nor アプリから操作 has a message that reaches it.
+#[tauri::command]
+pub async fn create_folder(parent: String, name: String) -> Result<PathBuf, String> {
+    make_folder(&parent, &name).map_err(Into::into)
+}
+
 fn stays_open(arguments: &[OsString]) -> bool {
     if arguments.is_empty() {
         return false;
@@ -275,4 +352,115 @@ fn find_external_folders() -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
     folders.sort_unstable();
     folders.dedup();
     Ok(folders)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A temp folder of this test's own, removed afterwards.
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let path = env::temp_dir().join(format!("cmdn-folders-{}-{name}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn text(&self) -> &str {
+            self.0.to_str().unwrap()
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn creates_one_trimmed_folder_and_refuses_a_taken_name() {
+        let temp = Temp::new("create");
+        let made = make_folder(temp.text(), "  新しいフォルダー (2) ").unwrap();
+        assert_eq!(made, temp.0.join("新しいフォルダー (2)"));
+        assert!(made.is_dir());
+        assert_eq!(
+            make_folder(temp.text(), "新しいフォルダー (2)"),
+            Err("同じ名前のフォルダーがあります。")
+        );
+        fs::write(temp.0.join("note"), "").unwrap();
+        assert_eq!(
+            make_folder(temp.text(), "NOTE"),
+            Err("同じ名前のファイルがあります。")
+        );
+    }
+
+    #[test]
+    fn refuses_names_windows_cannot_hold() {
+        let temp = Temp::new("names");
+        let long = "a".repeat(256);
+        for name in [
+            "",
+            "   ",
+            ".",
+            "..",
+            r"a\b",
+            "a/b",
+            r"..\a",
+            "../a",
+            "c:",
+            "a*",
+            "a?",
+            "a\"",
+            "a<",
+            "a>",
+            "a|",
+            "a\u{1}b",
+            "a.",
+            "a. ",
+            "a..",
+            "CON",
+            "con",
+            "prn.txt",
+            "AUX .log",
+            "nul",
+            "COM1",
+            "com9.tar.gz",
+            "LPT1",
+            "lpt9",
+            "COM¹",
+            &long,
+        ] {
+            assert!(make_folder(temp.text(), name).is_err(), "{name:?}");
+        }
+        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 0);
+        for name in ["CONSOLE", "COM0", "COM10", "a.CON", ".git", &long[1..]] {
+            assert_eq!(folder_name(name), Ok(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn needs_an_existing_absolute_parent_without_traversal() {
+        let temp = Temp::new("parent");
+        let file = temp.0.join("file");
+        fs::write(&file, "").unwrap();
+        let inner = temp.0.join("inner");
+        fs::create_dir(&inner).unwrap();
+        for parent in [
+            temp.0.join("missing"),
+            temp.0.join(r"missing\deeper"),
+            file,
+            inner.join(".."),
+            PathBuf::from("relative"),
+            PathBuf::from(format!(r"\\?\{}", temp.text())),
+        ] {
+            assert_eq!(
+                make_folder(parent.to_str().unwrap(), "made"),
+                Err("作成先のフォルダーがありません。"),
+                "{parent:?}"
+            );
+        }
+        assert!(!temp.0.join("made").exists() && !temp.0.join("missing").exists());
+    }
 }

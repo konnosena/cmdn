@@ -4,8 +4,8 @@
 // Open it as http://localhost:<port>/ (WebAuthn needs a domain as RP ID, not an IP address).
 // Passkeys: challenges, origin, RP ID hash, flags, userHandle and base64url fields are checked; signatures
 // and attestation are not. Pairing returns a ticket that only authorizes registering the passkey.
-// Inspect: GET /mock/log (every WS message received). Simulate: POST /mock/desktop-claim?pane=ID
-// (the desktop takes the pane back), POST /mock/drop (cut every WebSocket), POST /mock/expire-sessions
+// Inspect: GET /mock/log (every WS message received; sizes lists every PTY size change). Simulate:
+// POST /mock/desktop-claim?pane=ID (the PC user clicks or types in the pane), POST /mock/drop (cut every WebSocket), POST /mock/expire-sessions
 // (sessions end silently; the next HTTP call gets 401 reauth), POST /mock/lock (sessions end and
 // sockets close with 4403), POST /mock/revoke (devices removed, sockets close with 4401; their passkeys
 // then get 401 unknownCredential).
@@ -15,6 +15,15 @@
 // Order: each workspace carries updatedAt, as the PC does (ms; 0 = nothing since startup). Activity changes, input,
 // start and open-tab bump it. POST /mock/bump?path=FOLDER[&at=MS] sets it by hand (at=0 resets), omit updatedAt
 // from the state with ?legacy=1 (POST /mock/bump?legacy=1, again with legacy=0 to restore).
+// Sessions: the state says sessions:true and {type:"sessions"} lists made-up Claude Code, Codex, agy and OpenCode
+// sessions. {type:"resume-session",tool,id} brings the session's running pane forward or opens one (marked with
+// session:{tool,id}), in a new folder if it is not open. POST /mock/sessions?off=1 acts as a cmdn without them
+// (off=0 back), ?empty=1 lists none, ?slow=MS delays the answer. --root DIR serves another build of the web app.
+// Width (protocol 4): the state says width:true. {type:"claim",pane,cols,rows} gives the pane that client's size,
+// {type:"resize"} stores the client's size and applies it while the client owns the pane, input with claim:true
+// takes it at the stored size, and release, detach, attaching elsewhere or disconnecting give it back to the
+// desktop size. At least 20x5. POST /mock/width?off=1 acts as an older cmdn (off=0 back). The pane p-size is a
+// program that redraws a full-width frame on each resize and prints the size it got.
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -28,7 +37,7 @@ const port = Number(arg('--port') || 47823);
 const idleMs = Number(arg('--idle-ms') || 900000);
 const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const pairCode = arg('--code') || Array.from(randomBytes(8), byte => alphabet[byte % alphabet.length]).join('');
-const root = 'dist/remote';
+const root = arg('--root') || 'dist/remote';
 // id -> { id, name, credential: { id } | null, ticket, ticketExpires, challenge: { value, expires } | null }
 // A device is pending (no credential) until its passkey is registered with the pairing ticket.
 const devices = new Map();
@@ -43,6 +52,7 @@ const passkeyLog = [];
 const log = [];
 const pushes = [];
 const clients = new Set();
+let clientCount = 0;
 const webVersionChecks = [];
 // { version, serve } while the reported web app version is overridden.
 let webOverride = null;
@@ -63,7 +73,8 @@ function pane(id, shell, options = {}) {
     running: options.running ?? true, activity: options.activity || '',
     cwd: options.cwd || 'C:\\work\\demo',
     ring: Buffer.from(options.ring ?? ''), line: '',
-    desktop: options.size || { cols: 120, rows: 30 }, remote: null, owner: 'desktop', size: null, subscribers: new Set(),
+    // remote: client id -> its size; owner: 'desktop' or the owning client's id.
+    desktop: options.size || { cols: 120, rows: 30 }, remote: new Map(), owner: 'desktop', size: null, subscribers: new Set(),
   };
   value.size = { ...value.desktop };
   panes.set(id, value);
@@ -73,6 +84,7 @@ const prompt = p => (p.shell === 'powershell' ? `PS ${p.cwd}> ` : p.shell === 'w
 pane('p-echo', 'cmd', { ring: `${banner}C:\\work\\demo>` });
 pane('p-dsr', 'powershell', { ring: `PowerShell 7.5\r\n${queries}PS C:\\work\\demo> `, size: { cols: 100, rows: 30 } });
 pane('p-wsl', 'wsl', { number: 2, running: false });
+pane('p-size', 'cmd', { cwd: 'C:\\work\\sizes' });
 // Claude Code's symbols, which phone fonts lack (src/remote/fonts).
 const claude = [
   '❯ fix the failing test', '', '⏺ Update(src/app.js)', '  ⎿  Updated src/app.js with 2 additions', '',
@@ -111,9 +123,62 @@ const workspaces = [
     { key: 't1', name: '', active: true, panes: ['p-echo'] },
     { key: 't2', name: 'claude', active: false, panes: ['p-dsr', 'p-wsl'] },
     { key: 't4', name: '色見本', active: false, panes: ['p-colors'] },
+    { key: 't5', name: '', title: 'Claude Code', active: false, panes: ['p-size'] },
   ] },
   { path: 'C:\\Users\\me\\プロジェクト', name: 'プロジェクト', updatedAt: 0, tabs: [{ key: 't3', name: '', title: 'Fix the login bug', active: true, panes: ['p-busy'] }] },
 ];
+
+// Made-up sessions, newest first as the PC sends them; times are relative to the mock's start.
+const minute = 60_000;
+const started = Date.now();
+const fixtureSessions = [
+  { tool: 'claude', id: '3f2a9c1e-7b4d-4e8a-9c21-5d6e7f8a9b01', title: 'ログイン画面の入力チェックを直す', path: 'C:\\work\\demo', age: 4 * minute },
+  { tool: 'codex', id: '8b1c2d3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e', title: 'Add retries to the upload client', path: 'C:\\Users\\me\\プロジェクト', age: 38 * minute },
+  { tool: 'opencode', id: 'ses_4Fq9ZrT2mXc8LpB1kD7wQe3NaY', title: 'READMEのセットアップ手順を見直す', path: 'C:\\work\\demo', age: 3 * 60 * minute },
+  { tool: 'agy', id: 'c0ffee00-1234-4abc-9def-0123456789ab', title: 'Refactor the settings dialog', path: 'C:\\work\\docs', age: 26 * 60 * minute },
+  { tool: 'claude', id: '5e6f7a8b-9c0d-4e1f-a2b3-c4d5e6f7a8b9', title: 'テストが時々落ちる原因を調べる', path: 'C:\\Users\\me\\プロジェクト', age: 3 * 24 * 60 * minute },
+  { tool: 'codex', id: '0a1b2c3d-4e5f-4a6b-8c7d-8e9f0a1b2c3d', title: 'Move the config file to TOML', path: 'C:\\work\\demo', age: 10 * 24 * 60 * minute },
+  { tool: 'claude', id: '9d8c7b6a-5f4e-4d3c-b2a1-0f9e8d7c6b5a', title: 'ドキュメントサイトのCIを用意する', path: 'C:\\work\\docs', age: 45 * 24 * 60 * minute },
+];
+const sessionMode = { off: false, empty: false, slow: 0 };
+const folderName = path => path.split('\\').filter(Boolean).at(-1) || path;
+const sessionList = () => (sessionMode.empty ? [] : fixtureSessions.map(({ tool, id, title, path, age }) => ({
+  tool, id, title, folder: folderName(path), path, updated: started - age,
+})));
+// The panes opened for a session, while they run: pane id -> { tool, id }.
+const paneSessions = new Map();
+
+function resumeSession(client, message) {
+  const session = fixtureSessions.find(item => item.tool === message.tool && item.id === message.id);
+  if (!session) {
+    client.sendJson({ type: 'error', message: 'セッションが見つかりません。' });
+    return;
+  }
+  const running = [...paneSessions].find(([id, value]) => value.tool === session.tool && value.id === session.id && panes.get(id)?.running);
+  if (running) {
+    const workspace = workspaceOf(running[0]);
+    for (const tab of workspace.tabs) tab.active = tab.panes.includes(running[0]);
+    bump(workspace);
+    broadcastState();
+    return;
+  }
+  setTimeout(() => {
+    let workspace = workspaces.find(item => item.path === session.path);
+    if (!workspace) {
+      workspace = { path: session.path, name: folderName(session.path), updatedAt: 0, tabs: [] };
+      workspaces.push(workspace);
+    }
+    const id = `p-resume-${randomBytes(3).toString('hex')}`;
+    const command = { claude: 'claude --resume', codex: 'codex resume', agy: 'agy --resume', opencode: 'opencode --session' }[session.tool];
+    const p2 = pane(id, 'cmd', { cwd: session.path, ring: `${banner}${session.path}>${command} ${session.id}\r\n\r\n⏺ ${session.title}\r\n\r\n❯ ` });
+    p2.activity = 'ready';
+    paneSessions.set(id, { tool: session.tool, id: session.id });
+    for (const tab of workspace.tabs) tab.active = false;
+    workspace.tabs.push({ key: id, name: '', title: session.title, active: true, panes: [id] });
+    bump(workspace);
+    broadcastState();
+  }, 500);
+}
 
 let legacy = false;
 // Never goes backwards or repeats, so a bump always changes the order.
@@ -133,16 +198,22 @@ function publishedState() {
         ...(legacy ? {} : { title: tab.title || '' }),
         panes: tab.panes.map(id => {
           const p = panes.get(id);
-          return { id, number: p.number, shell: p.shell, label: p.label, activity: p.activity, running: p.running };
+          const session = !sessionMode.off && paneSessions.get(id);
+          return { id, number: p.number, shell: p.shell, label: p.label, activity: p.activity, running: p.running, ...(session ? { session } : {}) };
         }),
       })),
     })),
   };
 }
 
+const widthMode = { off: false };
+const stateMessage = () => ({
+  type: 'state', state: publishedState(), ...(sessionMode.off ? {} : { sessions: true }), ...(widthMode.off ? {} : { width: true }),
+});
+
 function broadcastState() {
-  const state = publishedState();
-  for (const client of clients) if (client.authed) client.sendJson({ type: 'state', state });
+  const message = stateMessage();
+  for (const client of clients) if (client.authed) client.sendJson(message);
 }
 
 function output(p, data) {
@@ -151,11 +222,46 @@ function output(p, data) {
   for (const client of p.subscribers) client.sendBinary(bytes);
 }
 
+const sizes = [];
 function applySize(p, size) {
   if (!size || (size.cols === p.size.cols && size.rows === p.size.rows)) return;
   p.size = { ...size };
-  console.log(`[size] ${p.id} -> ${size.cols}x${size.rows} (${p.owner})`);
+  const owner = p.owner === 'desktop' ? 'desktop' : `client ${p.owner}`;
+  console.log(`[size] ${p.id} -> ${size.cols}x${size.rows} (${owner})`);
+  sizes.push({ at: Date.now(), pane: p.id, ...p.size, owner });
   for (const client of p.subscribers) client.sendJson({ type: 'size', pane: p.id, ...p.size });
+  if (p.id === 'p-size') drawSize(p);
+}
+// Like Claude Code: clears and redraws its frame at the new width.
+function drawSize(p) {
+  const { cols, rows } = p.size;
+  const inner = cols - 2;
+  const fit = text => text.padEnd(inner).slice(0, inner);
+  const lines = [
+    `╭${'─'.repeat(inner)}╮`,
+    `│${fit(' ✻ Welcome to the size demo')}│`,
+    `│${fit('')}│`,
+    `│${fit(`   cwd: ${p.cwd}`)}│`,
+    `╰${'─'.repeat(inner)}╯`,
+    '',
+    `\x1b[38;2;215;119;87m⏺\x1b[0m Window size: ${cols} columns × ${rows} rows`,
+    '',
+    '─'.repeat(cols),
+    `> ${p.line}`,
+    '─'.repeat(cols),
+    '  ? for shortcuts',
+  ];
+  output(p, `\x1b[2J\x1b[3J\x1b[H${lines.join('\r\n')}\x1b[10;${3 + p.line.length}H`);
+}
+drawSize(panes.get('p-size'));
+const atLeast = ({ cols, rows }) => ({ cols: Math.max(20, cols), rows: Math.max(5, rows) });
+// The client leaves the pane: its size is forgotten and, if it had the pane, the desktop size comes back.
+function release(p, client) {
+  if (!p) return;
+  p.remote.delete(client.id);
+  if (p.owner !== client.id) return;
+  p.owner = 'desktop';
+  applySize(p, p.desktop);
 }
 
 function echo(p, data) {
@@ -182,6 +288,16 @@ function echo(p, data) {
   }
 }
 
+// The size demo keeps its own prompt line inside its frame.
+function sizeInput(p, data) {
+  for (const char of data) {
+    if (char === '\r') p.line = '';
+    else if (char === '\x7f') p.line = p.line.slice(0, -1);
+    else if (char >= ' ') p.line += char;
+  }
+  drawSize(p);
+}
+
 function handleMessage(client, message) {
   log.push({ at: Date.now(), ...message, session: message.session ? '***' : undefined });
   if (!client.authed) {
@@ -192,7 +308,7 @@ function handleMessage(client, message) {
       client.authed = true;
       client.session = message.session;
       clearTimeout(client.authTimer);
-      client.sendJson({ type: 'state', state: publishedState() });
+      client.sendJson(stateMessage());
     }
     return;
   }
@@ -203,6 +319,7 @@ function handleMessage(client, message) {
       client.sendJson({ type: 'pong' });
       break;
     case 'attach':
+      if (client.attached !== p) release(client.attached, client);
       client.attached?.subscribers.delete(client);
       client.attached = null;
       if (!p || !p.running) {
@@ -221,19 +338,34 @@ function handleMessage(client, message) {
       }
       break;
     case 'detach':
+      release(client.attached, client);
       client.attached?.subscribers.delete(client);
       client.attached = null;
       break;
     case 'resize':
       if (!p) break;
-      p.remote = { cols: message.cols, rows: message.rows };
-      if (p.owner === 'remote') applySize(p, p.remote);
+      p.remote.set(client.id, atLeast(message));
+      if (p.owner === client.id) applySize(p, p.remote.get(client.id));
+      break;
+    case 'claim':
+      if (!p || widthMode.off) break;
+      p.remote.set(client.id, atLeast(message));
+      p.owner = client.id;
+      applySize(p, p.remote.get(client.id));
+      break;
+    case 'release':
+      if (!widthMode.off) release(p, client);
       break;
     case 'input':
       if (!p?.running) break;
-      if (message.claim && p.owner !== 'remote') {
-        p.owner = 'remote';
-        applySize(p, p.remote);
+      if (message.claim && p.owner !== client.id && p.remote.has(client.id)) {
+        p.owner = client.id;
+        applySize(p, p.remote.get(client.id));
+      }
+      if (!message.data) break;
+      if (p.id === 'p-size') {
+        sizeInput(p, String(message.data));
+        break;
       }
       echo(p, String(message.data));
       bump(workspaceOf(p.id));
@@ -247,6 +379,14 @@ function handleMessage(client, message) {
         bump(workspaceOf(p.id));
         broadcastState();
       }, 600);
+      break;
+    case 'sessions':
+      if (sessionMode.off) client.sendJson({ type: 'error', message: '不明なメッセージです。' });
+      else setTimeout(() => client.sendJson({ type: 'sessions', items: sessionList() }), sessionMode.slow);
+      break;
+    case 'resume-session':
+      if (sessionMode.off) client.sendJson({ type: 'error', message: '不明なメッセージです。' });
+      else resumeSession(client, message);
       break;
     case 'open-tab': {
       const workspace = workspaces.find(item => item.path === message.workspace);
@@ -285,7 +425,7 @@ function upgrade(request, socket) {
   socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
   socket.setNoDelay(true);
   const client = {
-    authed: false, attached: null, socket,
+    id: ++clientCount, authed: false, attached: null, socket,
     sendJson: message => socket.writable && socket.write(frame(1, Buffer.from(JSON.stringify(message)))),
     sendBinary: bytes => socket.writable && socket.write(frame(2, bytes)),
     close: code => {
@@ -324,6 +464,7 @@ function upgrade(request, socket) {
   const cleanup = () => {
     if (client.authed) touchSession(client.session);
     clients.delete(client);
+    for (const p of panes.values()) release(p, client);
     client.attached?.subscribers.delete(client);
     clearTimeout(client.authTimer);
   };
@@ -540,7 +681,8 @@ const server = createServer(async (request, response) => {
       return json(response, 200, {
         log, pushes, passkeys: passkeyLog, issuedSessions, issuedTickets, webVersionChecks,
         sessions: [...sessions.values()].map(({ deviceId, lastActive }) => ({ deviceId, lastActive })),
-        panes: [...panes.values()].map(p => ({ id: p.id, owner: p.owner, size: p.size, remote: p.remote })),
+        sizes,
+        panes: [...panes.values()].map(p => ({ id: p.id, owner: p.owner, size: p.size, remote: Object.fromEntries(p.remote) })),
       });
     }
     if (path === '/mock/web-version' && request.method === 'POST') {
@@ -555,6 +697,12 @@ const server = createServer(async (request, response) => {
       if (workspace) bump(workspace, url.searchParams.has('at') ? Number(url.searchParams.get('at')) : undefined);
       broadcastState();
       return json(response, 200, workspaces.map(({ path, updatedAt }) => ({ path, updatedAt })));
+    }
+    if (path === '/mock/sessions' && request.method === 'POST') {
+      for (const key of ['off', 'empty']) if (url.searchParams.has(key)) sessionMode[key] = url.searchParams.get(key) === '1';
+      if (url.searchParams.has('slow')) sessionMode.slow = Number(url.searchParams.get('slow')) || 0;
+      broadcastState();
+      return json(response, 200, sessionMode);
     }
     if (path === '/mock/drop' && request.method === 'POST') {
       for (const client of clients) client.socket.destroy();
@@ -574,6 +722,11 @@ const server = createServer(async (request, response) => {
       sessions.clear();
       closeClients(client => client.authed, 4401);
       return json(response, 200, {});
+    }
+    if (path === '/mock/width' && request.method === 'POST') {
+      widthMode.off = url.searchParams.get('off') === '1';
+      broadcastState();
+      return json(response, 200, widthMode);
     }
     if (path === '/mock/desktop-claim' && request.method === 'POST') {
       const p = panes.get(url.searchParams.get('pane'));

@@ -207,6 +207,20 @@ fn expiry_defaults_to_thirty_days() {
     assert_eq!(parse(&saved), None);
 }
 
+#[test]
+fn settings_with_the_removed_security_options_still_load() {
+    let config: Config = serde_json::from_str(
+        r#"{"security":{"readOnly":true,"deviceBound":true},"enabled":true,"expiryDays":7,
+            "devices":[{"id":"a","name":"phone","created":1,"lastSeen":2,
+            "passkey":{"backup":{"eligible":true,"synced":true},"id":"aWQ","publicKey":"","signCount":0}}]}"#,
+    )
+    .unwrap();
+    assert!(config.enabled);
+    assert_eq!(config.expiry_days, Some(7));
+    assert!(config.devices[0].passkey.is_some());
+    assert!(!serde_json::to_string(&config).unwrap().contains("security"));
+}
+
 fn device(id: &str, last_seen: u64) -> Device {
     Device {
         id: id.into(),
@@ -428,6 +442,37 @@ fn register(paired: &Paired, authenticator: &Authenticator) -> passkey::Unlocked
         .unwrap()
 }
 
+#[test]
+fn synced_phone_passkeys_register_and_log_in() {
+    let paired = paired();
+    let auth = Authenticator::new();
+    let remote = &paired.remote;
+    // Backup eligible and backed up, as Google Password Manager and iCloud Keychain report.
+    let options = remote.register_options(&paired.id, &PARTY).unwrap();
+    let mut req = serde_json::json!({
+        "id": b64(&auth.id),"rawId":b64(&auth.id),"type":"public-key",
+        "response":{"clientDataJSON":b64(&auth.create(RP_ID,ORIGIN,&challenge(&options)).0)}
+    });
+    req["response"]["attestationObject"] = json!(b64(
+        &auth.attestation_object(auth.auth_data(RP_ID, 0x1d, true))
+    ));
+    remote
+        .register_passkey(&paired.id, &PARTY, &serde_json::from_value(req).unwrap())
+        .unwrap();
+    let attempt = || {
+        let client = webauthn::authenticator::client_data(
+            "webauthn.get",
+            &challenge(&remote.login_options(&PARTY)),
+            ORIGIN,
+        );
+        let data = auth.auth_data(RP_ID, 0x0d, false);
+        let req = json!({"id":b64(&auth.id),"rawId":b64(&auth.id),"type":"public-key",
+            "response":{"clientDataJSON":b64(&client),"authenticatorData":b64(&data),"signature":b64(&auth.sign(&data,&client)),"userHandle":b64(paired.id.as_bytes())}});
+        remote.login(&PARTY, &serde_json::from_value(req).unwrap())
+    };
+    attempt().unwrap();
+}
+
 fn wait_for_toast(toasts: &Mutex<Vec<String>>) -> Vec<String> {
     let deadline = Instant::now() + Duration::from_secs(5);
     while toasts.lock().unwrap().is_empty() && Instant::now() < deadline {
@@ -489,7 +534,7 @@ fn ticket_registers_a_passkey_once() {
     assert!(status.devices[0].passkey);
     assert_eq!(
         wait_for_toast(&paired.toasts),
-        ["新しいスマホ「<Pixel> & 9」を登録しました"]
+        ["ブラウザーから操作に「<Pixel> & 9」を登録しました"]
     );
 
     // The ticket is burnt: it cannot register again or replace the passkey.
@@ -852,8 +897,8 @@ fn device_names_lose_control_and_format_characters() {
     assert_eq!(device_name("  Pixel 9  "), "Pixel 9");
     assert_eq!(device_name("a\u{202E}b\u{200B}c\nd\u{7}e\u{FEFF}"), "abcde");
     assert_eq!(device_name("\u{E0041}\u{2066}x\u{2069}"), "x");
-    assert_eq!(device_name("\u{200B} \u{0}"), "スマホ");
-    assert_eq!(device_name(""), "スマホ");
+    assert_eq!(device_name("\u{200B} \u{0}"), "ブラウザー");
+    assert_eq!(device_name(""), "ブラウザー");
     assert_eq!(device_name(&"あ".repeat(100)).chars().count(), MAX_NAME);
     assert_eq!(device_name("<Pixel> & 9"), "<Pixel> & 9");
 }
@@ -1019,4 +1064,76 @@ fn serves_through_tailscale() {
     )
     .unwrap();
     terminals.close_all();
+}
+
+#[tokio::test]
+async fn emergency_forgets_phone_and_invalidates_its_session() {
+    let paired = paired();
+    let remote = &paired.remote;
+    pretend_running(remote);
+    let session = register(&paired, &Authenticator::new()).session;
+    assert!(remote.unlocked(Some(&session)).is_some());
+    remote.emergency().await.unwrap();
+    assert!(remote.unlocked(Some(&session)).is_none());
+    assert!(!remote.status().enabled && !remote.status().running);
+    assert!(remote.status().devices.is_empty());
+}
+
+pub(crate) const CLAUDE_SESSION: &str = "3f2a9c1e-7b4d-4e8a-9c21-5d6e7f8a9b01";
+pub(crate) const OPENCODE_SESSION: &str = "ses_4Fq9ZrT2mXc8LpB1kD7wQe3NaY";
+
+/// Made-up sessions in place of this PC's, newest first as the scan gives them.
+pub(crate) fn scanned_sessions(remote: &Remote) {
+    remote.set_session_source(Arc::new(|| {
+        vec![
+            Session {
+                tool: Tool::Claude,
+                id: CLAUDE_SESSION.into(),
+                title: "ログイン画面の入力チェックを直す".into(),
+                cwd: r"C:\work\demo".into(),
+                updated: 1_767_100_000_000,
+            },
+            Session {
+                tool: Tool::OpenCode,
+                id: OPENCODE_SESSION.into(),
+                title: "Refactor the settings dialog".into(),
+                cwd: r"C:\Users\me\プロジェクト".into(),
+                updated: 1_767_000_000_000,
+            },
+        ]
+    }));
+}
+
+/// The list the phone and the Android app get for `scanned_sessions`.
+pub(crate) fn listed_sessions() -> Value {
+    json!({ "type": "sessions", "items": [
+        { "tool": "claude", "id": CLAUDE_SESSION, "title": "ログイン画面の入力チェックを直す",
+          "folder": "demo", "path": r"C:\work\demo", "updated": 1_767_100_000_000_u64 },
+        { "tool": "opencode", "id": OPENCODE_SESSION, "title": "Refactor the settings dialog",
+          "folder": "プロジェクト", "path": r"C:\Users\me\プロジェクト", "updated": 1_767_000_000_000_u64 },
+    ]})
+}
+
+#[test]
+fn the_state_says_sessions_can_be_listed() {
+    let profile = tempfile::tempdir().unwrap();
+    let remote = Remote::new(
+        profile.path().into(),
+        Terminals::default(),
+        Arc::new(|_, _| {}),
+    );
+    let message: Value = serde_json::from_str(&remote.state_message()).unwrap();
+    assert_eq!(message["type"], "state");
+    assert_eq!(message["sessions"], true);
+}
+
+#[test]
+fn a_folder_name_is_its_last_part() {
+    assert_eq!(sessions::folder_name(r"C:\work\demo"), "demo");
+    assert_eq!(sessions::folder_name(r"C:\work\demo\"), "demo");
+    assert_eq!(
+        sessions::folder_name(r"\\server\share\プロジェクト"),
+        "プロジェクト"
+    );
+    assert_eq!(sessions::folder_name(r"C:\"), "C:");
 }

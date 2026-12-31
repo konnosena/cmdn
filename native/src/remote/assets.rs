@@ -3,7 +3,7 @@
 
 include!(concat!(env!("OUT_DIR"), "/remote_assets.rs"));
 
-pub const NOT_BUILT: &str = "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>cmdn</title><p>スマホ用の画面がビルドされていません。npm run build を実行してください。</p>";
+pub const NOT_BUILT: &str = "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>cmdn</title><p>ブラウザー用の画面がビルドされていません。npm run build を実行してください。</p>";
 
 pub fn get(path: &str) -> Option<&'static [u8]> {
     FILES

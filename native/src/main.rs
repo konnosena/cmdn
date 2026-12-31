@@ -5,7 +5,10 @@ mod clipboard;
 mod elevated;
 mod folders;
 mod notification;
+mod pc_security;
 mod remote;
+mod restart;
+mod sessions;
 mod terminal;
 mod update;
 
@@ -277,6 +280,7 @@ fn show_menu(
                         format!("{label}を開く"),
                     )
                 });
+            let builder = builder.text(format!("folder-new:{path}"), "新しいフォルダー");
             with_path_items(builder.separator(), &path)
         }
         ("workspace", Some(key)) => {
@@ -291,11 +295,14 @@ fn show_menu(
             .text(format!("close-tab:{key}"), "閉じる"),
         ("app", _) => MenuBuilder::new(&window)
             .text("terminal-appearance", "cmdの表示設定")
-            .text("remote-settings", "スマホから操作")
+            .text("pc-settings", "アプリから操作")
+            .text("remote-settings", "ブラウザーから操作")
             .text("check-update", "更新を確認")
             .separator()
             .text("import-folders", "外部cmdのフォルダーを追加")
-            .text("refresh-folders", "フォルダーツリーを更新"),
+            .text("refresh-folders", "フォルダーツリーを更新")
+            .separator()
+            .text("restart", "再起動"),
         _ => return Err("Unknown menu".into()),
     };
     menu.build()
@@ -327,25 +334,34 @@ fn confirm_quit(app: &AppHandle, title: &str, text: &str) -> bool {
 }
 
 fn quit(app: &AppHandle) {
+    shutdown(app, false);
+}
+
+fn shutdown(app: &AppHandle, restart: bool) {
     let terminals = app.state::<Workspace>().terminals.clone();
     if !terminals.begin_shutdown() {
         return;
     }
     if terminals.is_empty() {
-        app.exit(0);
+        if prepare_exit(app, &terminals, restart) {
+            app.exit(0);
+        }
         return;
     }
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let activity = terminals.activity();
         let window_app = app.clone();
-        let _ = app.run_on_main_thread(move || finish_quit(window_app, terminals, activity));
+        let _ =
+            app.run_on_main_thread(move || finish_quit(window_app, terminals, activity, restart));
     });
 }
 
 fn quit_message(activity: Option<Activity>) -> Option<String> {
     match activity {
-        None => Some("端末の状態を確認できませんでした。このまま cmdn を終了しますか？".into()),
+        None => Some(
+            "端末の状態を確認できませんでした。実行中の処理が中断される可能性があります。".into(),
+        ),
         Some(Activity { running: 0, wsl: 0 }) => None,
         Some(Activity { running, wsl }) => {
             let mut message = String::new();
@@ -367,14 +383,37 @@ fn quit_message(activity: Option<Activity>) -> Option<String> {
     }
 }
 
-fn finish_quit(app: AppHandle, terminals: Terminals, activity: Option<Activity>) {
+fn prepare_exit(app: &AppHandle, terminals: &Terminals, restart: bool) -> bool {
+    if restart && let Err(error) = restart::schedule() {
+        terminals.cancel_shutdown();
+        message_box(
+            app,
+            "cmdnを再起動できませんでした",
+            &error.to_string(),
+            windows_sys::Win32::UI::WindowsAndMessaging::MB_OK
+                | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
+        );
+        return false;
+    }
+    true
+}
+
+fn finish_quit(app: AppHandle, terminals: Terminals, activity: Option<Activity>, restart: bool) {
+    let title = if restart {
+        "cmdnを再起動しますか？"
+    } else {
+        "cmdnを終了しますか？"
+    };
     let message = quit_message(activity);
     if let Some(message) = &message
-        && !confirm_quit(&app, "cmdnを終了しますか？", message)
+        && !confirm_quit(&app, title, message)
     {
         terminals.cancel_shutdown();
         update::cancel();
         show_window(&app);
+        return;
+    }
+    if !prepare_exit(&app, &terminals, restart) {
         return;
     }
     let _ = app.emit("shutdown-status", true);
@@ -394,6 +433,8 @@ fn menu_event(app: &AppHandle, event: MenuEvent) {
     if let Some((kind, value)) = id.split_once(':') {
         if matches!(kind, "close-workspace" | "close-tab" | "rename-tab") {
             let _ = app.emit(kind, value);
+        } else if kind == "folder-new" {
+            let _ = app.emit("new-folder", value);
         } else if kind == "copy-path" {
             let _ = set_clipboard_text(value.into());
         } else if kind == "open-explorer" {
@@ -427,8 +468,13 @@ fn menu_event(app: &AppHandle, event: MenuEvent) {
         match id {
             "tray-show" => show_window(app),
             "tray-quit" => quit(app),
+            "restart" => shutdown(app, true),
             "check-update" => update::check_now(app),
-            "terminal-appearance" | "remote-settings" | "import-folders" | "refresh-folders" => {
+            "terminal-appearance"
+            | "pc-settings"
+            | "remote-settings"
+            | "import-folders"
+            | "refresh-folders" => {
                 let _ = app.emit(id, ());
             }
             _ => {}
@@ -459,7 +505,7 @@ fn main() {
     }
     // Electron and Tauri use different instance locks. Hand off Explorer launches
     // until the user's previous terminal workspace has finished.
-    if forward_to_legacy_install() {
+    if restart::handoff() || forward_to_legacy_install() {
         return;
     }
     let app = tauri::Builder::default()
@@ -544,22 +590,24 @@ fn main() {
                     }
                 })
                 .build(app)?;
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                .title("cmdn")
-                .inner_size(1360., 830.)
-                .min_inner_size(920., 540.)
-                .theme(Some(Theme::Dark))
-                .background_color(Color(0, 0, 0, 255))
-                .decorations(false)
-                .shadow(true)
-                .visible(false)
-                .drag_and_drop(true)
-                .browser_accelerator_keys(false)
-                .on_navigation(|url| {
-                    url.scheme() == "http" && url.host_str() == Some("tauri.localhost")
-                })
-                .on_new_window(|_, _| NewWindowResponse::Deny)
-                .build()?;
+            let main_window =
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                    .title("cmdn")
+                    .inner_size(1360., 830.)
+                    .min_inner_size(920., 540.)
+                    .theme(Some(Theme::Dark))
+                    .background_color(Color(0, 0, 0, 255))
+                    .decorations(false)
+                    .shadow(true)
+                    .visible(false)
+                    .drag_and_drop(true)
+                    .browser_accelerator_keys(false)
+                    .on_navigation(|url| {
+                        url.scheme() == "http" && url.host_str() == Some("tauri.localhost")
+                    })
+                    .on_new_window(|_, _| NewWindowResponse::Deny)
+                    .build()?;
+            pc_security::monitor(&main_window);
             update::check_on_startup(app.handle());
             Ok(())
         })
@@ -575,6 +623,7 @@ fn main() {
             folder_roots,
             folder_list,
             folder_resolve,
+            create_folder,
             external_folders,
             show_menu,
             save_workspaces,
@@ -589,6 +638,22 @@ fn main() {
             remote_revoke_device,
             remote_set_expiry,
             remote_publish,
+            pc_addresses,
+            pc_devices,
+            pc_history,
+            pc_approve,
+            pc_emergency,
+            pc_copy,
+            pc_qr,
+            pc_forget,
+            pc_set_expiry,
+            pc_connect,
+            pc_send,
+            pc_disconnect,
+            pc_share,
+            pc_stop,
+            sessions::session_list,
+            sessions::session_tool_available,
             clipboard::paste_clipboard,
             write_clipboard,
             show_notification,

@@ -1,4 +1,5 @@
-// How this phone shows things: text size, line spacing and colour theme. Kept per phone; the PC is unaffected.
+// How this phone shows things: text size, line spacing, colour theme and whose width the program draws for.
+// Kept per phone.
 const storageKey = 'cmdn-remote-display';
 
 // The terminal's natural font size. A larger one gives fewer columns when the phone sets the PTY size.
@@ -7,6 +8,13 @@ export const textSizes = [
   { id: 'medium', label: '中', font: 14 },
   { id: 'large', label: '大', font: 16 },
   { id: 'huge', label: '特大', font: 18 },
+];
+
+// cmdの幅: 'phone' takes the pane's width while it is open here, so programs draw for this screen;
+// 'pc' never does, and the PC's width is fitted to the screen. The wide layout calls the first 画面に合わせる.
+export const widths = [
+  { id: 'phone', label: 'スマホに合わせる', wideLabel: '画面に合わせる' },
+  { id: 'pc', label: 'PCのまま' },
 ];
 
 export const spacings = [
@@ -72,8 +80,8 @@ export const themes = [
   },
 ];
 
-const defaults = { size: 'medium', spacing: 'normal', theme: 'dark' };
-const choices = { size: textSizes, spacing: spacings, theme: themes };
+const defaults = { size: 'medium', spacing: 'normal', theme: 'dark', width: 'phone' };
+const choices = { size: textSizes, spacing: spacings, theme: themes, width: widths };
 
 const pick = (key, id) => choices[key].find(choice => choice.id === id) || choices[key].find(choice => choice.id === defaults[key]);
 

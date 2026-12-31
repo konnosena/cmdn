@@ -17,7 +17,7 @@ use tauri::{
 };
 use winreg::{RegKey, enums::HKEY_CURRENT_USER};
 
-use crate::Workspace;
+use crate::{Workspace, sessions::Resume};
 
 mod activity;
 mod interrupt;
@@ -294,11 +294,33 @@ impl Terminals {
         self.arbitrate(id, |sizes| sizes.claim(owner));
     }
 
+    /// The desktop's or one remote client's own size, applied while that side owns the terminal.
     pub fn resize(&self, id: &str, owner: Owner, size: Size) {
         self.arbitrate(id, |sizes| match owner {
             Owner::Desktop => sizes.desktop_resized(size),
-            Owner::Remote => sizes.remote_resized(size),
+            Owner::Remote(client) => sizes.remote_resized(client, size),
         });
+    }
+
+    /// A remote client takes the terminal at its own size, with one resize.
+    pub fn take(&self, id: &str, client: u64, size: Size) {
+        self.arbitrate(id, |sizes| {
+            let stored = sizes.remote_resized(client, size);
+            sizes.claim(Owner::Remote(client)).or(stored)
+        });
+    }
+
+    /// A remote client left the terminal: the desktop gets it back if that client had it.
+    pub fn release(&self, id: &str, client: u64) {
+        self.arbitrate(id, |sizes| sizes.release(client));
+    }
+
+    /// A remote client disconnected: every terminal it had goes back to the desktop.
+    pub fn release_client(&self, client: u64) {
+        let ids: Vec<String> = self.0.lock().unwrap().sessions.keys().cloned().collect();
+        for id in ids {
+            self.release(&id, client);
+        }
     }
 
     /// Returns false when there is no such terminal.
@@ -351,12 +373,29 @@ impl Terminals {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn start(
         self,
         id: String,
         directory: PathBuf,
         system: PathBuf,
         shell: Shell,
+        size: PtySize,
+        output: Channel,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.start_resuming(id, directory, system, shell, None, size, output)
+    }
+
+    /// Starts a shell that first runs `resume`, when given, and stays open
+    /// after it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_resuming(
+        self,
+        id: String,
+        directory: PathBuf,
+        system: PathBuf,
+        shell: Shell,
+        resume: Option<&Resume>,
         size: PtySize,
         output: Channel,
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -368,7 +407,7 @@ impl Terminals {
         let mut writer = pair.master.take_writer()?;
         let mut child = pair
             .slave
-            .spawn_command(shell_command(shell, &system, &directory)?)?;
+            .spawn_command(shell_command(shell, &system, &directory, resume)?)?;
         drop(pair.slave);
 
         let (input, commands) = mpsc::channel();
@@ -547,7 +586,7 @@ fn network_share(path: &str) -> Option<&str> {
 /// Whether a folder a shell reported may be opened at all. Only local drives,
 /// WSL and the workspace's own network share qualify: even looking at another
 /// server's share would send it the user's Windows credentials.
-fn allowed_start_directory(path: &str, folder: &Path) -> bool {
+pub(crate) fn allowed_start_directory(path: &str, folder: &Path) -> bool {
     if path.chars().any(char::is_control) || path.contains(['"', '/']) {
         return false;
     }
@@ -611,10 +650,14 @@ fn shell_command(
     shell: Shell,
     system: &Path,
     directory: &Path,
+    resume: Option<&Resume>,
 ) -> Result<CommandBuilder, Box<dyn std::error::Error>> {
+    if resume.is_some() && shell != Shell::Cmd {
+        return Err("Sessions resume in cmd".into());
+    }
     let unc = directory.to_string_lossy().starts_with(r"\\");
     let mut command = match shell {
-        Shell::Cmd => return Ok(cmd(system, directory)),
+        Shell::Cmd => return Ok(cmd(system, directory, resume)),
         Shell::Powershell => {
             let (program, _) = powershell(system);
             let mut command = CommandBuilder::new(program);
@@ -659,7 +702,10 @@ fn cmd_prompt(existing: Option<&str>) -> String {
     }
 }
 
-fn cmd(system: &Path, directory: &Path) -> CommandBuilder {
+/// cmd in `directory`. With `resume`, cmd runs that command first and keeps
+/// its prompt in the folder after the command exits. The folder is only ever
+/// the working directory, never part of the command line.
+fn cmd(system: &Path, directory: &Path, resume: Option<&Resume>) -> CommandBuilder {
     let mut command = CommandBuilder::new(system.join("cmd.exe"));
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
@@ -672,8 +718,16 @@ fn cmd(system: &Path, directory: &Path) -> CommandBuilder {
             format!("\"{}\"", directory.display()),
         );
         command.args(["/D", "/V:OFF", "/K", "pushd", "%CMDN_START_DIRECTORY%"]);
+        if let Some(resume) = resume {
+            command.arg("&&");
+            command.args(resume.args());
+        }
     } else {
         command.cwd(directory);
+        if let Some(resume) = resume {
+            command.arg("/K");
+            command.args(resume.args());
+        }
     }
     command
 }
@@ -712,7 +766,8 @@ pub struct Started {
 }
 
 /// Starts a shell for the workspace folder `directory`, in `cwd` instead
-/// while that is still an allowed folder.
+/// while that is still an allowed folder. With `resume`, a cmd that first
+/// resumes that agent session.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn terminal_create(
@@ -721,6 +776,7 @@ pub async fn terminal_create(
     directory: PathBuf,
     cwd: Option<String>,
     shell: Option<Shell>,
+    resume: Option<Resume>,
     cols: u16,
     rows: u16,
     output: Channel,
@@ -734,7 +790,15 @@ pub async fn terminal_create(
             .then(|| wsl_distro(&directory))
             .flatten();
         terminals
-            .start(id, directory, system, shell, pty_size(cols, rows), output)
+            .start_resuming(
+                id,
+                directory,
+                system,
+                shell,
+                resume.as_ref(),
+                pty_size(cols, rows),
+                output,
+            )
             .map(|()| Started { distro })
             .map_err(|error| error.to_string())
     })

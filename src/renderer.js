@@ -1,11 +1,13 @@
 import '@xterm/xterm/css/xterm.css';
 import './style.css';
 import './tauri.js';
+import { setupPC } from './pc.js';
 import { FolderTree, folderKey, folderName } from './folder-tree.js';
 import { icon } from './icons.js';
 import { cleanText, titleLength } from './osc-requests.js';
 import { TerminalPane, shellLabels } from './terminal-pane.js';
 import { readAppearancePreferences, resolveTerminalAppearance, terminalSchemes } from './terminal-settings.js';
+import { SessionList, isSessionId, sessionKey, sessionTools } from './session-list.js';
 
 const api = window.cmdn;
 const get = id => document.getElementById(id);
@@ -22,6 +24,7 @@ const closePaneButton = get('close-pane');
 const newTabSplit = get('new-tab-split');
 const newTabMenu = get('new-tab-menu');
 const newTabMenuButton = get('new-tab-menu-button');
+const sidebarTabs = { folders: get('show-folders'), sessions: get('show-sessions') };
 const remoteDialog = get('remote-settings');
 const remoteSwitch = get('remote-enabled');
 const workspaces = new Map();
@@ -47,14 +50,17 @@ let remoteActionError;
 // replaces a status pushed while the command ran.
 let remoteStatusPushes = 0;
 let pairing;
+let sidebarView = 'folders';
+// Sessions whose tab is being opened, so a second click does not start another.
+const resuming = new Set();
 
-const tree = new FolderTree(get('folder-tree'), showError);
+const tree = new FolderTree(get('folder-tree'), showError, clearError);
 
 for (const [id, glyph] of Object.entries({
   'address-icon': 'folder', 'address-go': 'arrow',
   'toggle-explorer': 'sidebar', 'app-menu': 'menu', 'empty-icon': 'terminal',
   'split-right': 'right', 'split-bottom': 'bottom', 'close-pane': 'removePane', 'add-cmd-tab': 'plus',
-  'new-tab-menu-button': 'chevronDown',
+  'new-tab-menu-button': 'chevronDown', 'session-search-icon': 'search', 'session-search-clear': 'close',
 })) {
   get(id).prepend(icon(glyph));
 }
@@ -71,6 +77,71 @@ function setExplorerVisible(visible) {
   explorerToggle.title = label;
 }
 
+const sessionList = new SessionList({
+  list: get('session-list'),
+  search: get('session-search'),
+  clear: get('session-search-clear'),
+  load: () => api.sessions(),
+  open: session => void resumeSession(session),
+});
+
+function setSidebarView(view, save = true) {
+  sidebarView = view === 'sessions' ? 'sessions' : 'folders';
+  const sessions = sidebarView === 'sessions';
+  for (const [name, tab] of Object.entries(sidebarTabs)) {
+    const selected = name === sidebarView;
+    tab.setAttribute('aria-selected', String(selected));
+    tab.tabIndex = selected ? 0 : -1;
+  }
+  workspaceList.hidden = sessions;
+  get('session-view').hidden = !sessions;
+  get('workspaces').setAttribute('aria-label', sessions ? 'セッション' : '開いているフォルダー');
+  if (sessions) sessionList.show();
+  else sessionList.hide();
+  if (save) saveWorkspaceLayout();
+}
+
+// The pane of a tab this list opened for the session, while the session still runs in it.
+function resumedPane(session) {
+  const key = sessionKey(session);
+  for (const workspace of workspaces.values()) {
+    for (const tab of workspace.tabs) {
+      for (const pane of tab.panes) {
+        const { resume } = pane;
+        if (resume && !resume.done && pane.running && sessionKey(resume) === key) return { tab, pane };
+      }
+    }
+  }
+  return undefined;
+}
+
+// Opens the session's folder like any other and resumes the session in a new cmd tab there. Asked from the
+// phone or the Android app (`background`), the tab opens as one they open does: the PC keeps its folder and focus.
+async function resumeSession(session, { background = false } = {}) {
+  if (!Object.hasOwn(sessionTools, session.tool) || !isSessionId(session.tool, session.id)) return;
+  const key = sessionKey(session);
+  const running = resumedPane(session);
+  if (running) {
+    if (background) return;
+    activate(running.tab.workspace, false);
+    activateTab(running.tab, false);
+    running.pane.focus();
+    return;
+  }
+  if (resuming.has(key)) return;
+  resuming.add(key);
+  try {
+    const program = session.tool;
+    if (!await api.sessionToolAvailable(program).catch(() => false)) {
+      showError(`${program} コマンドが見つかりません`);
+      return;
+    }
+    await enqueueFolder(session.cwd, { resume: { tool: session.tool, id: session.id }, background });
+  } finally {
+    resuming.delete(key);
+  }
+}
+
 function openTerminalAppearance() {
   if (appearanceDialog.open) return;
   for (const [name, value] of Object.entries(appearancePreferences)) {
@@ -84,7 +155,7 @@ const tailscaleMessages = {
   stopped: 'Tailscaleが停止しています',
   nohttps: 'TailscaleのHTTPS証明書が有効になっていません',
 };
-const remoteTimeFormat = new Intl.DateTimeFormat('ja-JP', { dateStyle: 'short', timeStyle: 'short' });
+const remoteTimeFormat = new Intl.DateTimeFormat('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
 // Accepts epoch milliseconds, epoch seconds or an ISO string.
 function remoteTime(value) {
@@ -122,13 +193,6 @@ function renderPairingCountdown() {
   get('remote-expiry').textContent = `残り ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
 }
 
-function formatRemoteDate(value) {
-  const time = remoteTime(value);
-  if (time === undefined) return '';
-  const date = new Date(time);
-  return `${date.getFullYear()}/${String(date.getMonth() + 1).padStart(2, '0')}/${String(date.getDate()).padStart(2, '0')}`;
-}
-
 function renderRemoteIndicator() {
   const names = remoteDevices().filter(device => device.connected === true).map(device => device.name || '名前のない端末');
   const indicator = get('remote-indicator');
@@ -146,32 +210,30 @@ function deviceRow(device) {
   name.className = 'remote-device-name truncate';
   name.textContent = device.name || '名前のない端末';
   const meta = document.createElement('span');
-  meta.className = 'remote-device-meta';
+  meta.className = 'remote-device-meta truncate';
   const lastSeen = formatRemoteTime(device.lastSeen);
   const created = formatRemoteTime(device.created);
-  const expires = formatRemoteDate(device.expiresAt);
   const parts = [];
   if (device.pending === true) {
     parts.push(['登録待ち', 'remote-device-warn']);
   } else {
-    if (device.connected === true) parts.push(['接続中', 'remote-device-state']);
     if (device.passkey === false) parts.push(['パスキー未登録', 'remote-device-warn']);
-    parts.push([lastSeen ? `最終接続 ${lastSeen}` : created ? `登録 ${created}` : '']);
+    parts.push(device.connected === true ? ['接続中', 'remote-device-state']
+      : [lastSeen ? `最終接続 ${lastSeen}` : created ? `登録 ${created}` : '']);
     if (device.push) parts.push(['通知オン']);
-    if (expires) parts.push([`期限 ${expires}`]);
   }
   meta.append(...parts.filter(([text]) => text).flatMap(([text, className], index) => {
     const part = document.createElement('span');
     part.textContent = text;
     if (className) part.className = className;
-    return index ? ['　·　', part] : [part];
+    return index ? [' · ', part] : [part];
   }));
   details.append(name, meta);
   const remove = document.createElement('button');
   remove.className = 'toolbar-button';
   remove.type = 'button';
-  remove.textContent = '削除';
-  remove.setAttribute('aria-label', `${name.textContent}を削除`);
+  remove.textContent = '登録解除';
+  remove.setAttribute('aria-label', `${name.textContent} の登録を解除`);
   remove.disabled = remoteBusy;
   remove.addEventListener('click', () => void remoteAction(() => api.revokeRemoteDevice(device.id)));
   row.append(details, remove);
@@ -768,6 +830,8 @@ function remoteState() {
           label: pane.label,
           activity: pane.activity,
           running: pane.running && pane.connected,
+          // The session this pane resumes, while it runs there: the phone lands on it.
+          ...(pane.resume && !pane.resume.done ? { session: { tool: pane.resume.tool, id: pane.resume.id } } : {}),
         })),
       })),
     })),
@@ -809,7 +873,9 @@ function saveWorkspaceLayout() {
       layout: serializeLayout(tab.root),
     })),
   }));
-  api.saveWorkspaces({ folders, active: current?.path, explorerVisible: !explorer.hidden, appearancePreferences });
+  api.saveWorkspaces({
+    folders, active: current?.path, explorerVisible: !explorer.hidden, sidebarView, appearancePreferences,
+  });
 }
 
 function activate(workspace, focus = true, reveal = true) {
@@ -859,9 +925,11 @@ function enqueueFolder(directory, options = {}) {
     const key = folderKey(resolved);
     const existing = workspaces.get(key);
     if (existing) {
-      if (!options.bulk) {
+      if (options.background) openTab(existing, 'single', 'cmd', false, undefined, options.resume);
+      else if (!options.bulk) {
         activate(existing);
-        if (options.preset) openTab(existing, options.preset, options.shell);
+        if (options.resume) openTab(existing, 'single', 'cmd', true, undefined, options.resume);
+        else if (options.preset) openTab(existing, options.preset, options.shell);
       }
       return;
     }
@@ -870,8 +938,10 @@ function enqueueFolder(directory, options = {}) {
     workspaces.set(key, workspace);
     mountWorkspaceRow(workspace);
     if (options.saved?.tabs.length) restoreTabs(workspace, options.saved);
-    activate(workspace, false, !options.bulk);
-    if (!workspace.activeTab) openTab(workspace, options.preset || 'single', options.shell);
+    // From the phone, a new folder opens behind the one the PC shows.
+    if (!options.background || !current) activate(workspace, false, !options.bulk && !options.background);
+    if (options.resume) openTab(workspace, 'single', 'cmd', !options.background, undefined, options.resume);
+    else if (!workspace.activeTab) openTab(workspace, options.preset || 'single', options.shell);
     return true;
   }).catch(error => {
     console.error(error);
@@ -977,7 +1047,8 @@ function redrawLayout(tab) {
 }
 
 // `directory` is where the shell starts instead of the workspace folder, while it still exists.
-function createPane(tab, number = tab.nextPane, shell = 'cmd', directory = undefined) {
+// `resume` ({ tool, id }) makes a cmd pane resume that session first.
+function createPane(tab, number = tab.nextPane, shell = 'cmd', directory = undefined, resume = undefined) {
   tab.nextPane = Math.max(tab.nextPane, number + 1);
   const pane = new TerminalPane(tab.workspace, number,
     () => setActivePane(tab, pane),
@@ -987,6 +1058,7 @@ function createPane(tab, number = tab.nextPane, shell = 'cmd', directory = undef
     },
     resolveTerminalAppearance(windowsAppearance, appearancePreferences), shell);
   pane.directory = directory;
+  if (resume) pane.resume = { tool: resume.tool, id: resume.id, started: false, done: false };
   pane.onTitle = () => paneTitleChanged(tab, pane);
   pane.onRunningChange = schedulePublish;
   pane.onChanged = paneChanged;
@@ -1035,10 +1107,11 @@ function restoreTabs(workspace, saved) {
   setTabCount(workspace);
 }
 
-function openTab(workspace, preset, shell = 'cmd', focus = true, directory = undefined) {
+function openTab(workspace, preset, shell = 'cmd', focus = true, directory = undefined, resume = undefined) {
   const tab = createTab(workspace);
   const count = { single: 1, right: 2, bottom: 2, grid: 4 }[preset];
-  const [first, second, third, fourth] = Array.from({ length: count }, () => createPane(tab, undefined, shell, directory));
+  const [first, second, third, fourth] = Array.from({ length: count },
+    (_, index) => createPane(tab, undefined, shell, directory, index === 0 ? resume : undefined));
   switch (preset) {
     case 'single':
       tab.root = first;
@@ -1124,6 +1197,7 @@ function paneInDirection(tab, key) {
 const shiftedDigits = { '!': '1', '"': '2', '@': '2', '#': '3' };
 
 function handleShortcut(event) {
+  if (!get('pc-view').hidden) return;
   if (event.isComposing || document.querySelector('dialog[open]')) return;
   const { target } = event;
   if (target instanceof Element && !target.classList.contains('xterm-helper-textarea')
@@ -1241,6 +1315,7 @@ api.onRenameTab(id => {
 });
 api.onImportFolders(() => void initialized.then(importCmdFolders));
 api.onRefreshFolders(refreshTree);
+api.onNewFolder(path => void tree.startNewFolder(path));
 api.onTerminalAppearance(() => void initialized.then(openTerminalAppearance));
 api.onShutdownStatus(shuttingDown => {
   terminalArea.closest('.app-columns').inert = shuttingDown;
@@ -1263,7 +1338,7 @@ api.onCloseTab(id => {
 });
 api.onTerminalData((id, data) => terminals.get(id)?.terminal.write(data));
 api.onTerminalExit((id, code) => terminals.get(id)?.stop(`終了 (${code})`));
-api.onTerminalSize((id, cols, rows, owner) => terminals.get(id)?.followSize(owner, cols, rows));
+api.onTerminalSize((id, cols, rows, owner, device) => terminals.get(id)?.followSize(owner, cols, rows, device));
 api.onRemoteOpenTab((path, shell) => void initialized.then(() => {
   const workspace = workspaces.get(folderKey(path));
   if (!workspace || !newTabEntries.some(entry => entry.shell === shell && !entry.elevated)) return;
@@ -1276,6 +1351,7 @@ api.onRemoteStartPane(id => void initialized.then(() => {
   if (!tab.mounted) mountTab(tab);
   else if (!pane.running && !pane.disposed) void pane.start();
 }));
+api.onRemoteResumeSession(session => void initialized.then(() => resumeSession(session, { background: true })));
 api.onRemoteInput(id => terminals.get(id)?.markChanged());
 api.onRemoteSettings(() => void initialized.then(openRemoteSettings));
 api.onRemoteStatus(status => {
@@ -1434,6 +1510,18 @@ tabList.addEventListener('keydown', event => {
   get(`${next.layoutElement.id}-tab`).focus();
 });
 get('choose-folder').addEventListener('click', focusAddress);
+for (const [view, tab] of Object.entries(sidebarTabs)) {
+  tab.addEventListener('click', () => {
+    if (view !== sidebarView) setSidebarView(view);
+  });
+}
+get('sidebar-views').addEventListener('keydown', event => {
+  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+  event.preventDefault();
+  const view = { ArrowLeft: 'folders', Home: 'folders', ArrowRight: 'sessions', End: 'sessions' }[event.key];
+  if (view !== sidebarView) setSidebarView(view);
+  sidebarTabs[view].focus();
+});
 
 let zoomDelta = 0;
 document.addEventListener('wheel', event => {
@@ -1477,11 +1565,15 @@ api.onFileDrag({
   },
   leave: () => highlightDropTarget(undefined),
 });
+setupPC(() => resolveTerminalAppearance(windowsAppearance, appearancePreferences), () => {
+  current?.activeTab?.activePane?.focus();
+});
 activate(undefined);
 void refreshTree();
 const initialized = api.initialize().then(async ({ folders, home, importFolders, saved, terminalAppearance, shells }) => {
   renderNewTabMenu(shells);
   setExplorerVisible(saved.explorerVisible);
+  setSidebarView(saved.sidebarView, false);
   explorerToggle.disabled = false;
   windowsAppearance = terminalAppearance;
   appearancePreferences = saved.appearancePreferences;

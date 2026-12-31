@@ -2,6 +2,7 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { SearchAddon } from '@xterm/addon-search';
 import { WebLinksAddon } from '@xterm/addon-web-links';
+import { icon } from './icons.js';
 import { formatDroppedPaths } from './shell-paths.js';
 import {
   KittyNotifications, bodyLength, cleanText, clipboardText, notificationPayloadLimit, titleLength,
@@ -55,6 +56,13 @@ const defaultTheme = {
   brightBlue: '#a3ccff', brightMagenta: '#dfbfff', brightCyan: '#9ee5ee', brightWhite: '#f4f8fd',
 };
 
+// When the user last pressed a key or a pointer anywhere in the window. Focus that follows one is the user's,
+// as when a click on a tab or a shortcut moves to a pane; focus that cmdn moves on its own is not.
+let lastGesture = -Infinity;
+for (const type of ['pointerdown', 'keydown']) {
+  window.addEventListener(type, () => { lastGesture = performance.now(); }, true);
+}
+
 const searchDecorations = {
   matchBackground: '#4a4a2a',
   matchBorder: '#8a8a55',
@@ -84,7 +92,7 @@ export class TerminalPane {
     this.onNotification = undefined;
     this.quietUntil = 0;
     this.kittyNotifications = new KittyNotifications();
-    // While the phone owns the size, xterm follows the PTY instead of the window.
+    // While a phone, browser or app owns the size, xterm follows the PTY instead of the window.
     this.remoteOwned = false;
     this.desktopSize = undefined;
     this.pasting = false;
@@ -100,6 +108,9 @@ export class TerminalPane {
     this.cwd = undefined;
     // A WSL shell's distro, which names the Windows paths of its Linux folders.
     this.distro = undefined;
+    // { tool, id } of the agent session this pane resumes on its first start.
+    // `started` and `done` follow the program through cmd's title.
+    this.resume = undefined;
     this.disposed = false;
     this.element = document.createElement('section');
     this.element.className = 'terminal-pane';
@@ -125,13 +136,20 @@ export class TerminalPane {
     this.surface.className = 'pane-surface';
     this.host = document.createElement('div');
     this.host.className = 'terminal-host';
+    // Names the device that has the size.
     const remoteSize = document.createElement('span');
     remoteSize.className = 'pane-remote-size';
-    remoteSize.textContent = 'スマホのサイズ';
-    remoteSize.title = '入力するとこのPCのサイズに戻ります';
+    this.remoteDevice = document.createElement('span');
+    this.remoteDevice.className = 'pane-remote-device';
+    remoteSize.append(icon('width'), this.remoteDevice);
     this.surface.append(this.host, this.createSearchBar(), remoteSize);
     this.element.append(this.surface, this.exitActions);
     this.element.addEventListener('focusin', onFocus);
+    // A click anywhere in the pane, or the user moving the focus to it, takes the size back.
+    this.element.addEventListener('pointerdown', () => this.claim(), true);
+    this.element.addEventListener('focusin', () => {
+      if (performance.now() - lastGesture < 1000) this.claim();
+    });
     this.host.addEventListener('contextmenu', event => this.handleContextMenu(event), { capture: true });
 
     this.terminal = new Terminal({
@@ -273,6 +291,11 @@ export class TerminalPane {
     this.terminal.onData(data => {
       if (this.running) window.cmdn.writeTerminal(this.id, data);
     });
+    // Mouse reports in xterm's default encoding (mouse tracking without SGR mode 1006) arrive here.
+    // Past column or row 94 a coordinate byte is no longer ASCII, and Windows Terminal drops those too.
+    this.terminal.onBinary(data => {
+      if (this.running && /^[\x00-\x7f]*$/.test(data)) window.cmdn.writeTerminal(this.id, data);
+    });
     // Only user input takes the size back; xterm's own replies also arrive through onData.
     // onKey fires before the key's data, and capture runs before xterm's paste and IME handlers.
     this.terminal.onKey(() => {
@@ -384,7 +407,14 @@ export class TerminalPane {
   }
 
   handleTitleActivity(title) {
-    if (/(^|[\\/])cmd\.exe$/i.test(title)) {
+    const prompt = /(^|[\\/])cmd\.exe$/i.test(title);
+    if (this.resume && !this.resume.done) {
+      // cmd names itself alone at the prompt, so the resumed program has ended
+      // once that title follows any other.
+      if (!prompt) this.resume.started = true;
+      else if (this.resume.started) this.resume.done = true;
+    }
+    if (prompt) {
       this.clearActivity();
       return;
     }
@@ -526,17 +556,21 @@ export class TerminalPane {
       this.fitAddon.fit();
       return;
     }
-    // Keep the desktop size known, so taking the pane back resizes it only once.
+    // Keep the desktop size known, so taking the pane back resizes it only once. Measured without the scrollbars
+    // that a larger remote grid adds, which are gone once the pane is back.
+    this.host.style.overflow = 'hidden';
     const size = this.fitAddon.proposeDimensions();
+    this.host.style.overflow = '';
     if (!this.running || !(size?.cols > 0) || !(size?.rows > 0)) return;
     if (size.cols === this.desktopSize?.cols && size.rows === this.desktopSize?.rows) return;
     this.desktopSize = { cols: size.cols, rows: size.rows };
     window.cmdn.resizeTerminal(this.id, size.cols, size.rows);
   }
 
-  // Follows a PTY resize reported by the native side.
-  followSize(owner, cols, rows) {
+  // Follows a PTY resize reported by the native side. device names the remote owner.
+  followSize(owner, cols, rows, device = '') {
     if (owner === 'remote') {
+      this.remoteDevice.textContent = device || '接続先';
       if (!this.remoteOwned) {
         this.remoteOwned = true;
         this.desktopSize = { cols: this.terminal.cols, rows: this.terminal.rows };
@@ -551,7 +585,7 @@ export class TerminalPane {
     // Desktop-owned resizes are echoes of this pane's own reports.
   }
 
-  // Input on this PC takes the size back from the phone.
+  // Input, a click or the focus on this PC takes the size back.
   claim() {
     if (!this.remoteOwned || !this.running) return;
     // The claim is queued before the input that follows it.
@@ -597,8 +631,11 @@ export class TerminalPane {
     this.cwd = this.directory;
     this.distro = undefined;
     try {
+      // Only the first start resumes; a restarted shell is a plain one.
+      const resume = this.resume && !this.resume.requested ? { tool: this.resume.tool, id: this.resume.id } : null;
+      if (this.resume) this.resume.requested = true;
       const started = await window.cmdn.createTerminal(this.id, this.workspace.path, this.terminal.cols,
-        this.terminal.rows, this.shell, this.directory);
+        this.terminal.rows, this.shell, this.directory, resume);
       if (typeof started?.distro === 'string') this.distro = started.distro;
       if (this.running && !this.disposed) this.setConnected(true);
     } catch (error) {
@@ -609,6 +646,7 @@ export class TerminalPane {
   }
 
   stop(label) {
+    if (this.resume) this.resume.done = true;
     this.running = false;
     this.setConnected(false);
     this.clearActivity();

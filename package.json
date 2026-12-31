@@ -5,6 +5,7 @@
   "description": "A folder-based command prompt workspace for Windows",
   "scripts": {
     "build": "node scripts/build.mjs",
+    "android": "node scripts/android.mjs",
     "start": "node scripts/build.mjs --start",
     "package": "npm run build && node scripts/package.mjs",
     "release": "npm run package && node scripts/release.mjs",

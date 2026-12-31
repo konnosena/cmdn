@@ -166,7 +166,7 @@ mod tests {
             app.handle(),
             profile.path(),
             "cmdn",
-            "新しいスマホ「テスト <&>」を登録しました",
+            "ブラウザーから操作に「テスト <&>」を登録しました",
         );
         std::thread::sleep(std::time::Duration::from_secs(5));
     }

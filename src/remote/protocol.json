@@ -7,5 +7,5 @@
     "the server's Content-Security-Policy header, its content type map, or its response headers.",
     "Read by scripts/build.mjs (into dist/remote/web.json) and native/build.rs."
   ],
-  "protocol": 1
+  "protocol": 4
 }

@@ -5,3 +5,5 @@ release/
 native/target/
 native/gen/
 native/target-test/
+
+android/target/

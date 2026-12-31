@@ -28,6 +28,11 @@
   --shell-cmd: #d0d0d0;
   --shell-powershell: #6cb6ff;
   --shell-wsl: #f0a35e;
+  /* The desktop's session marker colours (src/style.css); ライト keeps their hues, darker. */
+  --tool-claude: #d97757;
+  --tool-codex: #7fb2ff;
+  --tool-agy: #b49cff;
+  --tool-opencode: #5fc9a0;
   --sheet: #1c1c1c;
   --sheet-border: #3d3d3d;
   --backdrop: #000b;
@@ -62,6 +67,10 @@
   --shell-cmd: #d4ccbf;
   --shell-powershell: #8fb8e6;
   --shell-wsl: #e8a873;
+  --tool-claude: #d97757;
+  --tool-codex: #7fb2ff;
+  --tool-agy: #b49cff;
+  --tool-opencode: #5fc9a0;
   --sheet: #2d2a26;
   --sheet-border: #4a443d;
   --backdrop: #0009;
@@ -89,6 +98,10 @@
   --shell-cmd: #4a463f;
   --shell-powershell: #1f5fb0;
   --shell-wsl: #a3560f;
+  --tool-claude: #b74c29;
+  --tool-codex: #316dc6;
+  --tool-agy: #7658d5;
+  --tool-opencode: #2a7c5c;
   --sheet: #fffdf8;
   --sheet-border: #d6cdbb;
   --backdrop: #2a272366;
@@ -115,6 +128,10 @@
   --shell-cmd: #fff;
   --shell-powershell: #a8ccff;
   --shell-wsl: #ffb870;
+  --tool-claude: #d97757;
+  --tool-codex: #7fb2ff;
+  --tool-agy: #b49cff;
+  --tool-opencode: #5fc9a0;
   --sheet: #000;
   --sheet-border: #fff;
   --backdrop: #000c;
@@ -225,6 +242,34 @@ h1, h2 { margin: 0; }
 .forget { display: block; margin: 28px auto 0; padding: 10px; }
 .version-line { margin: 4px 0 0; padding: 0 12px calc(16px + var(--safe-bottom)); text-align: center; color: var(--secondary); font-size: 12px; user-select: text; -webkit-user-select: text; }
 
+/* list views: folders or sessions */
+.top-bar .view-switch { flex: 1 1 auto; max-width: 260px; margin: 0 auto 0 2px; }
+.view-switch .segment { min-height: 36px; font-size: 14px; }
+.segment[aria-selected=true] { background: var(--pressed); color: var(--pressed-text); font-weight: 600; }
+.session-search { display: flex; flex: none; align-items: center; gap: 8px; min-height: 42px; margin: 10px 12px 4px; padding: 0 4px 0 12px; border: 1px solid var(--control-border); border-radius: 8px; background: var(--control); color: var(--secondary); }
+.session-search:focus-within { border-color: var(--highlight); }
+.session-search > svg { width: 18px; height: 18px; }
+.session-search-input { flex: 1; min-width: 0; height: 40px; padding: 0; border: 0; outline: 0; background: transparent; color: var(--text); font-size: 16px; -webkit-appearance: none; appearance: none; }
+.session-search-input::placeholder { color: var(--secondary); }
+.session-search-input::-webkit-search-cancel-button { display: none; }
+.session-search .icon-button { width: 34px; height: 34px; }
+.session-search .icon-button svg { width: 16px; height: 16px; }
+.session-group { padding-bottom: 4px; }
+.session-group-title { margin: 0; padding: 16px 16px 4px; color: var(--secondary); font-size: 13px; font-weight: 600; }
+.session-group:first-child .session-group-title { padding-top: 8px; }
+.session-row { display: grid; align-content: center; gap: 3px; width: 100%; min-width: 0; min-height: 58px; padding: 8px 16px; text-align: left; }
+.session-row:active { background: var(--hover); }
+.session-title { font-weight: 500; }
+.session-meta { display: flex; align-items: center; gap: 10px; min-width: 0; color: var(--secondary); font-size: 12px; }
+.session-folder { flex: 1; }
+.session-tool { display: inline-flex; flex: none; align-items: center; gap: 5px; }
+.session-tool::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--tool-color, var(--secondary)); }
+.session-tool[data-tool=claude] { --tool-color: var(--tool-claude); }
+.session-tool[data-tool=codex] { --tool-color: var(--tool-codex); }
+.session-tool[data-tool=agy] { --tool-color: var(--tool-agy); }
+.session-tool[data-tool=opencode] { --tool-color: var(--tool-opencode); }
+.session-time { flex: none; font-variant-numeric: tabular-nums; }
+
 .activity { display: inline-flex; flex: none; align-items: center; gap: 5px; color: var(--secondary); font-size: 12px; }
 .activity[data-activity=blocked] { color: var(--warning); }
 .activity-icon { width: 12px; height: 12px; border-radius: 50%; flex: none; }
@@ -324,11 +369,47 @@ h1, h2 { margin: 0; }
 .send-button svg { stroke-width: 2.2; }
 .enter-toggle[aria-pressed=false] { opacity: 0.55; }
 
+/* layouts: the phone shows the list or the terminal; a wide screen shows both, as the PC's own window */
+.main-layout { display: flex; flex: 1; flex-direction: column; min-height: 0; }
+.tab-bar { display: none; align-items: center; gap: 6px; flex: none; min-height: 48px; padding: env(safe-area-inset-top, 0px) 6px 0 8px; border-bottom: 1px solid var(--line); }
+.tab-strip { display: flex; flex: 1; gap: 4px; min-width: 0; padding: 6px 0; overflow-x: auto; scrollbar-width: none; }
+.tab-strip::-webkit-scrollbar { display: none; }
+.tab-chip { display: inline-flex; flex: none; align-items: center; gap: 8px; max-width: 260px; min-height: 34px; padding: 0 12px 0 10px; border: 1px solid transparent; border-radius: 8px; color: var(--secondary); font-size: 14px; }
+.tab-chip[aria-selected=true] { border-color: var(--control-border); background: var(--selection); color: var(--text); font-weight: 600; }
+.tab-chip .shell-icon { width: 16px; height: 16px; }
+.tab-chip .activity-label { display: none; }
+.term-overlay.is-blank { background: var(--background); }
+.main-layout.is-wide { flex-direction: row; }
+.main-layout.is-wide > .list-screen { flex: none; width: clamp(290px, 26vw, 380px); border-right: 1px solid var(--line); }
+.main-layout.is-wide > .term-screen { min-width: 0; }
+.main-layout.is-wide .tab-bar { display: flex; }
+.main-layout.is-wide .term-screen > .top-bar,
+.main-layout.is-wide .term-screen > .conn-status,
+.main-layout.is-wide .key-bar,
+.main-layout.is-wide .term-screen:not(.has-input) .send-row { display: none; }
+.main-layout.is-wide .term-scroll { padding: 8px 12px; }
+.main-layout.is-wide .send-row { padding-top: 6px; border-top: 1px solid var(--line); }
+.main-layout.is-wide .pane-row.is-current { background: var(--selection); }
+.main-layout.is-wide .pane-row.is-current .pane-label { font-weight: 600; }
+@media (hover: hover) {
+  .workspace-head:hover, .pane-row:hover, .session-row:hover, .sheet-choice:hover, .tab-chip:hover { background: var(--hover); }
+  .tab-chip:hover { color: var(--text); }
+  .tab-chip[aria-selected=true]:hover, .main-layout.is-wide .pane-row.is-current:hover { background: var(--selection); }
+  .icon-button:not([aria-pressed=true]):hover { background: var(--hover); color: var(--text); }
+  .key:hover, .start-button:hover, .shell-button:hover, .update-button:hover { background: var(--selection); }
+}
+/* On a wide screen a sheet is a dialog in the middle, not a strip across the whole width. */
+@media (min-width: 900px) {
+  .sheet-backdrop { align-items: center; justify-content: center; padding: 24px; }
+  .sheet { width: min(520px, 100%); padding-bottom: 14px; border-bottom: 1px solid var(--sheet-border); border-radius: 14px; box-shadow: 0 12px 40px var(--shadow); }
+}
+
 .toast {
   position: fixed;
   left: 50%;
   top: calc(var(--app-top) + var(--app-height) - var(--safe-bottom) - 150px);
   z-index: 40;
+  width: max-content;
   max-width: calc(100% - 32px);
   padding: 9px 14px;
   border: 1px solid var(--sheet-border);

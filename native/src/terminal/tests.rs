@@ -288,3 +288,120 @@ fn idle_shells_do_not_count_as_running_programs() {
     terminals.close_consoles_and_wait();
     assert!(terminals.is_empty());
 }
+
+#[test]
+fn a_resumed_session_runs_in_cmd_with_the_folder_only_as_its_working_directory() {
+    use crate::sessions::{Resume, Tool};
+    let system = PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32");
+    let folder = tempfile::tempdir().unwrap();
+    let id = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0";
+    let argv = |command: &CommandBuilder| -> Vec<String> {
+        command.get_argv()[1..]
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    };
+
+    let claude = Resume::new(Tool::Claude, id).unwrap();
+    let command = shell_command(Shell::Cmd, &system, folder.path(), Some(&claude)).unwrap();
+    assert_eq!(argv(&command), ["/K", "claude", "--resume", id]);
+    assert_eq!(
+        command.get_cwd().map(PathBuf::from).as_deref(),
+        Some(folder.path())
+    );
+
+    // A network folder still goes through pushd, outside the command line.
+    let codex = Resume::new(Tool::Codex, id).unwrap();
+    let share = Path::new(r"\\server\share\work & calc");
+    let command = shell_command(Shell::Cmd, &system, share, Some(&codex)).unwrap();
+    assert_eq!(
+        argv(&command),
+        [
+            "/D",
+            "/V:OFF",
+            "/K",
+            "pushd",
+            "%CMDN_START_DIRECTORY%",
+            "&&",
+            "codex",
+            "resume",
+            id
+        ]
+    );
+    assert!(!argv(&command).iter().any(|arg| arg.contains("server")));
+
+    let opencode = "ses_17f0a1b2c3d4AbCdEfGhIjKlMn";
+    for (resume, expected) in [
+        (
+            Resume::new(Tool::Agy, id),
+            ["/K", "agy", "--conversation", id],
+        ),
+        (
+            Resume::new(Tool::OpenCode, opencode),
+            ["/K", "opencode", "--session", opencode],
+        ),
+    ] {
+        let command = shell_command(Shell::Cmd, &system, folder.path(), resume.as_ref()).unwrap();
+        assert_eq!(argv(&command), expected);
+        assert_eq!(
+            command.get_cwd().map(PathBuf::from).as_deref(),
+            Some(folder.path())
+        );
+    }
+
+    let plain = shell_command(Shell::Cmd, &system, folder.path(), None).unwrap();
+    assert!(argv(&plain).is_empty());
+    assert!(shell_command(Shell::Powershell, &system, folder.path(), Some(&claude)).is_err());
+}
+
+#[test]
+fn a_resumed_session_returns_to_the_prompt_in_its_folder() {
+    use crate::sessions::{Resume, Tool};
+    let directory = tempfile::tempdir().unwrap();
+    // A stand-in for Claude Code in the folder, where cmd looks before PATH.
+    fs::write(
+        directory.path().join("claude.cmd"),
+        "@echo off\r\necho fake-claude %*\r\n",
+    )
+    .unwrap();
+    let system = PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32");
+    let id = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0";
+    let resume = Resume::new(Tool::Claude, id).unwrap();
+    let mut command = shell_command(Shell::Cmd, &system, directory.path(), Some(&resume)).unwrap();
+    // Never reach a real claude: PATH holds only Windows, and the folder is searched.
+    command.env("PATH", &system);
+    command.env_remove("NoDefaultCurrentDirectoryInExePath");
+
+    let pair = native_pty_system().openpty(pty_size(120, 30)).unwrap();
+    let mut reader = pair.master.try_clone_reader().unwrap();
+    let mut writer = pair.master.take_writer().unwrap();
+    let mut child = pair.slave.spawn_command(command).unwrap();
+    drop(pair.slave);
+    let folder = directory.path().to_string_lossy().into_owned();
+    let (done, finished) = mpsc::channel();
+    let seen = Arc::new(Mutex::new(String::new()));
+    let output = seen.clone();
+    thread::spawn(move || {
+        let mut buffer = [0; 4096];
+        while let Ok(length) = reader.read(&mut buffer) {
+            if length == 0 {
+                break;
+            }
+            let data = &buffer[..length];
+            if data.windows(4).any(|chunk| chunk == b"\x1b[6n") {
+                let _ = writer.write_all(b"\x1b[1;1R");
+            }
+            let mut seen = output.lock().unwrap();
+            seen.push_str(&String::from_utf8_lossy(data));
+            let ran = seen.find(&format!("fake-claude --resume {id}"));
+            // cmd's prompt follows it, still in the folder.
+            if ran.is_some_and(|at| seen[at..].contains(&format!("{folder}>"))) {
+                let _ = done.send(());
+                return;
+            }
+        }
+    });
+    let result = finished.recv_timeout(Duration::from_secs(15));
+    let _ = child.kill();
+    assert!(result.is_ok(), "{:?}", seen.lock().unwrap());
+}

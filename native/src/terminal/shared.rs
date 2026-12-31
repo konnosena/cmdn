@@ -1,8 +1,6 @@
 //! Per-terminal state shared between the output thread, the desktop commands and
 //! remote viewers: recent output, remote subscribers and the size arbitration.
 
-use serde::Serialize;
-
 use super::activity::PaneActivity;
 
 pub const RING_CAPACITY: usize = 1 << 20;
@@ -50,11 +48,11 @@ impl Ring {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+/// Who decides the PTY size: the desktop, or one remote client by its number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Owner {
     Desktop,
-    Remote,
+    Remote(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,12 +61,26 @@ pub struct Size {
     pub rows: u16,
 }
 
-/// "Last operated side wins": the PTY follows the size of whichever side the
-/// user last typed into.
+/// The smallest size a remote client may give a terminal.
+pub const MIN_COLS: u16 = 20;
+pub const MIN_ROWS: u16 = 5;
+
+impl Size {
+    fn at_least_minimum(self) -> Self {
+        Self {
+            cols: self.cols.max(MIN_COLS),
+            rows: self.rows.max(MIN_ROWS),
+        }
+    }
+}
+
+/// "The last active device owns the width": the PTY follows the size of the
+/// desktop or of the remote client that took it last. Each remote client's
+/// own size is kept, so taking the terminal resizes it once.
 #[derive(Debug)]
 pub struct Sizes {
     pub desktop: Size,
-    pub remote: Option<Size>,
+    remote: Vec<(u64, Size)>,
     pub owner: Owner,
     pub applied: Size,
 }
@@ -85,7 +97,7 @@ impl Sizes {
     pub fn new(size: Size) -> Self {
         Self {
             desktop: size,
-            remote: None,
+            remote: Vec::new(),
             owner: Owner::Desktop,
             applied: size,
         }
@@ -96,8 +108,13 @@ impl Sizes {
         self.settle(self.owner)
     }
 
-    pub fn remote_resized(&mut self, size: Size) -> Option<SizeChange> {
-        self.remote = Some(size);
+    /// A remote client's own size. It applies only while that client owns the terminal.
+    pub fn remote_resized(&mut self, client: u64, size: Size) -> Option<SizeChange> {
+        let size = size.at_least_minimum();
+        match self.remote.iter_mut().find(|(id, _)| *id == client) {
+            Some((_, saved)) => *saved = size,
+            None => self.remote.push((client, size)),
+        }
         self.settle(self.owner)
     }
 
@@ -105,12 +122,26 @@ impl Sizes {
         self.settle(owner)
     }
 
+    /// The client left: the desktop takes the terminal back if that client had it.
+    pub fn release(&mut self, client: u64) -> Option<SizeChange> {
+        self.remote.retain(|(id, _)| *id != client);
+        if self.owner == Owner::Remote(client) {
+            self.settle(Owner::Desktop)
+        } else {
+            None
+        }
+    }
+
     fn settle(&mut self, owner: Owner) -> Option<SizeChange> {
         let owner_changed = owner != self.owner;
         self.owner = owner;
         let target = match owner {
             Owner::Desktop => self.desktop,
-            Owner::Remote => self.remote.unwrap_or(self.applied),
+            Owner::Remote(client) => self
+                .remote
+                .iter()
+                .find(|(id, _)| *id == client)
+                .map_or(self.applied, |(_, size)| *size),
         };
         let resized = target != self.applied;
         self.applied = target;
@@ -185,33 +216,36 @@ mod tests {
         Size { cols, rows }
     }
 
+    const PHONE: Owner = Owner::Remote(1);
+    const BROWSER: Owner = Owner::Remote(2);
+
     #[test]
     fn owner_decides_the_pty_size() {
         let mut sizes = Sizes::new(size(120, 40));
-        // Viewing (a remote size report) does not change the PTY.
-        assert_eq!(sizes.remote_resized(size(50, 30)), None);
+        // A client's own size does not change the PTY until it takes the terminal.
+        assert_eq!(sizes.remote_resized(1, size(50, 30)), None);
         assert_eq!(sizes.applied, size(120, 40));
-        // Phone input claims the terminal and applies its size.
         assert_eq!(
-            sizes.claim(Owner::Remote),
+            sizes.claim(PHONE),
             Some(SizeChange {
                 size: size(50, 30),
-                owner: Owner::Remote,
+                owner: PHONE,
                 resized: true
             })
         );
         // Desktop resizes are stored but not applied while the phone owns it.
         assert_eq!(sizes.desktop_resized(size(130, 42)), None);
         assert_eq!(sizes.applied, size(50, 30));
+        // The owner's own resize (a rotation) applies at once.
         assert_eq!(
-            sizes.remote_resized(size(52, 30)),
+            sizes.remote_resized(1, size(52, 30)),
             Some(SizeChange {
                 size: size(52, 30),
-                owner: Owner::Remote,
+                owner: PHONE,
                 resized: true
             })
         );
-        assert_eq!(sizes.claim(Owner::Remote), None);
+        assert_eq!(sizes.claim(PHONE), None);
         // Desktop input takes it back at the latest desktop size.
         assert_eq!(
             sizes.claim(Owner::Desktop),
@@ -222,7 +256,7 @@ mod tests {
             })
         );
         assert_eq!(sizes.claim(Owner::Desktop), None);
-        assert_eq!(sizes.remote_resized(size(40, 20)), None);
+        assert_eq!(sizes.remote_resized(1, size(40, 20)), None);
     }
 
     #[test]
@@ -230,14 +264,14 @@ mod tests {
         let mut sizes = Sizes::new(size(80, 24));
         // The phone claims before it reported a size: the PTY keeps its size.
         assert_eq!(
-            sizes.claim(Owner::Remote),
+            sizes.claim(PHONE),
             Some(SizeChange {
                 size: size(80, 24),
-                owner: Owner::Remote,
+                owner: PHONE,
                 resized: false
             })
         );
-        sizes.remote_resized(size(80, 24));
+        sizes.remote_resized(1, size(80, 24));
         assert_eq!(
             sizes.claim(Owner::Desktop),
             Some(SizeChange {
@@ -246,5 +280,55 @@ mod tests {
                 resized: false
             })
         );
+    }
+
+    #[test]
+    fn the_latest_claim_wins() {
+        let mut sizes = Sizes::new(size(120, 40));
+        sizes.remote_resized(1, size(40, 30));
+        sizes.remote_resized(2, size(160, 50));
+        sizes.claim(PHONE);
+        assert_eq!(
+            sizes.claim(BROWSER),
+            Some(SizeChange {
+                size: size(160, 50),
+                owner: BROWSER,
+                resized: true
+            })
+        );
+        // The phone rotates meanwhile: kept for its next claim, not applied.
+        assert_eq!(sizes.remote_resized(1, size(80, 20)), None);
+        assert_eq!(sizes.applied, size(160, 50));
+        assert_eq!(sizes.claim(PHONE).unwrap().size, size(80, 20));
+        // The browser leaving changes nothing: the phone has the terminal.
+        assert_eq!(sizes.release(2), None);
+        assert_eq!(sizes.owner, PHONE);
+    }
+
+    #[test]
+    fn a_leaving_owner_returns_the_size_to_the_desktop() {
+        let mut sizes = Sizes::new(size(120, 40));
+        sizes.remote_resized(1, size(40, 30));
+        sizes.claim(PHONE);
+        sizes.desktop_resized(size(100, 35));
+        assert_eq!(
+            sizes.release(1),
+            Some(SizeChange {
+                size: size(100, 35),
+                owner: Owner::Desktop,
+                resized: true
+            })
+        );
+        // Its size went with it: claiming again before a new report keeps the PTY as it is.
+        assert_eq!(sizes.claim(PHONE).unwrap().size, size(100, 35));
+    }
+
+    #[test]
+    fn a_client_size_has_a_minimum() {
+        let mut sizes = Sizes::new(size(120, 40));
+        sizes.remote_resized(1, size(3, 2));
+        assert_eq!(sizes.claim(PHONE).unwrap().size, size(MIN_COLS, MIN_ROWS));
+        sizes.remote_resized(1, size(30, 1));
+        assert_eq!(sizes.applied, size(30, MIN_ROWS));
     }
 }

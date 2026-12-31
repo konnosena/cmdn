@@ -69,13 +69,15 @@ function readWorkspace(value) {
     folders,
     active: folders.some(folder => folder.path === value.active) ? value.active : null,
     explorerVisible: value?.explorerVisible !== false,
+    sidebarView: value?.sidebarView === 'sessions' ? 'sessions' : 'folders',
     appearancePreferences: readAppearancePreferences(value?.appearancePreferences),
   };
 }
 
 // The shell starts in `cwd` while that is still a folder, otherwise in `directory`.
+// With `resume` ({ tool, id }), cmd first resumes that agent session.
 // Resolves to { distro }, a WSL shell's distro or null.
-function createTerminal(id, directory, cols, rows, shell, cwd) {
+function createTerminal(id, directory, cols, rows, shell, cwd, resume) {
   const session = {};
   const decoder = new TextDecoder();
   const output = new Channel(buffer => {
@@ -90,7 +92,9 @@ function createTerminal(id, directory, cols, rows, shell, cwd) {
       onTerminalExit(id, new DataView(bytes.buffer).getUint32(1, true));
     }
   });
-  session.ready = call('terminal_create', { id, directory, cwd: cwd ?? null, shell, cols, rows, output }).catch(error => {
+  session.ready = call('terminal_create', {
+    id, directory, cwd: cwd ?? null, shell, resume: resume ?? null, cols, rows, output,
+  }).catch(error => {
     if (sessions.get(id) === session) sessions.delete(id);
     throw error;
   });
@@ -134,7 +138,10 @@ window.cmdn = {
     return folders.sort((a, b) => a.name.localeCompare(b.name, 'ja', { numeric: true, sensitivity: 'base' }));
   },
   resolve: (directory, base) => call('folder_resolve', { directory, base }),
+  createFolder: (parent, name) => call('create_folder', { parent, name }),
   externalFolders: () => call('external_folders'),
+  sessions: () => call('session_list'),
+  sessionToolAvailable: tool => call('session_tool_available', { tool }),
   showAppMenu: () => send('show_menu', { kind: 'app' }),
   showFolderMenu: directory => send('show_menu', { kind: 'folder', target: directory }),
   showWorkspaceMenu: (target, path) => send('show_menu', { kind: 'workspace', target, path }),
@@ -148,8 +155,10 @@ window.cmdn = {
   onRenameTab: callback => subscribe('rename-tab', callback),
   onImportFolders: callback => subscribe('import-folders', callback),
   onRefreshFolders: callback => subscribe('refresh-folders', callback),
+  onNewFolder: callback => subscribe('new-folder', callback),
   onTerminalAppearance: callback => subscribe('terminal-appearance', callback),
   onShutdownStatus: callback => subscribe('shutdown-status', callback),
+  onPcSettings: callback => subscribe('pc-settings', callback),
   onRemoteSettings: callback => subscribe('remote-settings', callback),
   onRemoteStatus: callback => subscribe('remote-status', callback),
   onRemoteOpenTab: callback => subscribe('remote-open-tab', ({ workspace, shell } = {}) => {
@@ -158,13 +167,34 @@ window.cmdn = {
   onRemoteStartPane: callback => subscribe('remote-start-pane', ({ pane } = {}) => {
     if (typeof pane === 'string') callback(pane);
   }),
+  onRemoteResumeSession: callback => subscribe('remote-resume-session', ({ tool, id, cwd } = {}) => {
+    if (typeof tool === 'string' && typeof id === 'string' && typeof cwd === 'string') callback({ tool, id, cwd });
+  }),
   onRemoteInput: callback => subscribe('remote-input', ({ pane } = {}) => {
     if (typeof pane === 'string') callback(pane);
   }),
-  onTerminalSize: callback => subscribe('terminal-size', ({ id, cols, rows, owner } = {}) => {
+  // device: the name of the phone, browser or app that owns the size, when owner is 'remote'.
+  onTerminalSize: callback => subscribe('terminal-size', ({ id, cols, rows, owner, device } = {}) => {
     if (typeof id === 'string' && Number.isSafeInteger(cols) && Number.isSafeInteger(rows) && cols > 0 && rows > 0
-      && (owner === 'desktop' || owner === 'remote')) callback(id, cols, rows, owner);
+      && (owner === 'desktop' || owner === 'remote')) callback(id, cols, rows, owner, typeof device === 'string' ? device : '');
   }),
+  pcAddresses: () => call('pc_addresses'),
+  pcDevices: () => call('pc_devices'),
+  pcForget: id => call('pc_forget', { id }),
+  pcShare: (address, mode) => call('pc_share', { address, mode }),
+  pcSetExpiry: days => call('pc_set_expiry', { days }),
+  pcEmergency: () => call('pc_emergency'),
+  pcQr: invitation => call('pc_qr', { invitation }),
+  onApprovalEnded: callback => subscribe('approval-ended', callback),
+  pcCopy: invitation => call('pc_copy', { invitation }),
+  pcHistory: () => call('pc_history'),
+  onPcApproval: callback => subscribe('pc-approval', callback),
+  pcApprove: (id, allow) => call('pc_approve', { id, allow }),
+  pcConnect: (invitation, receive, saved = null) => call('pc_connect', { invitation, saved, output: new Channel(receive) }),
+  pcSend: message => call('pc_send', { message: JSON.stringify(message) }),
+  pcDisconnect: () => send('pc_disconnect'),
+  pcStop: () => send('pc_stop'),
+  onPcStatus: callback => subscribe('pc-status', callback),
   remoteStatus: () => call('remote_status'),
   setRemoteEnabled: enabled => call('remote_set_enabled', { enabled }),
   remotePairingCode: () => call('remote_pairing_code'),
